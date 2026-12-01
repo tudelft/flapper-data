@@ -5,10 +5,31 @@ import rerun.blueprint as rrb
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 import argparse
-from flapper_data.data_loader import load, read_mocap_markers
+from flapper_data.data_loader import load, read_mocap_markers, rpm_to_freq
 
 # Frame definition: x forward, y left, z up
 # OptiTrack z,x,y --> x,y,z, switch also for quaternions
+
+TRAIL_SECONDS = 1.5  # length of the trail drawn behind the body
+TRAIL_COLOR = [255, 200, 0]
+
+# Wing animation of the processed view. Only the flapping frequency is measured: the
+# stroke phase, the amplitude and the wing outline are illustrative.
+RPM_COLUMNS = {"left": "onboard.motor.m2_rpm", "right": "onboard.motor.m4_rpm"}
+WING_STROKE = np.radians(44)  # sweep of each wing between clap and fully open
+WING_SPAN = 0.20  # root to tip [m]
+WING_CHORD = 0.09  # [m]
+WING_ROOT = np.array([0.0, 0.04, -0.09])  # FRD, right side; used without dihedral markers
+
+
+def _trail_view(**kwargs):
+    """A 3D view of /flapper/ where /flapper/trail only shows its last TRAIL_SECONDS."""
+    trail_range = rrb.VisibleTimeRanges(
+        timeline="time",
+        start=rrb.TimeRangeBoundary.cursor_relative(seconds=-TRAIL_SECONDS),
+        end=rrb.TimeRangeBoundary.cursor_relative(),
+    )
+    return rrb.Spatial3DView(origin="/flapper/", name="flapper", overrides={"/flapper/trail": trail_range}, **kwargs)
 
 
 def _calculate_flapping_frequency(signal_window, sample_rate, fft_size, freq_range):
@@ -67,7 +88,7 @@ class FlapperLogger:
 
     BLUEPRINT = rrb.Blueprint(
         rrb.Vertical(
-            rrb.Spatial3DView(origin="/flapper/", name="flapper"),
+            _trail_view(),
             rrb.TimeSeriesView(origin="/dihedral/", name="dihedral", visible=False),
             rrb.TimeSeriesView(origin="/rotations/", name="rotations", visible=False),
             rrb.TimeSeriesView(origin="/frequency/", name="frequency", visible=False),
@@ -133,8 +154,14 @@ class FlapperLogger:
             1 for c in df.columns if re.match(rf"^{re.escape(prefix)}fb\d+x$", c)
         )
 
-        # The wing layers need the wing rigid bodies, which only older recordings have
+        # The wing layers need the wing rigid bodies, which only the oldest recordings have
         self._has_wings = any(c.startswith(f"{prefix}fblw") for c in df.columns)
+
+        # Labeled markers on the dihedral arms, only in some of the takes
+        self._has_dihedral_markers = f"{prefix}dlx" in df.columns
+
+        # Last valid body position, start of the next trail segment
+        self._trail_prev = None
 
         # Pre-compute per-wing dihedral offsets from initial window
         self._dihedral_offsets = self._calculate_dihedral_offset() if self._has_wings else {}
@@ -150,11 +177,15 @@ class FlapperLogger:
         if self.show_body:
             self._log_body_markers(i)
             self._log_body_strips(i)
+            self._log_trail(i)
 
         if self.show_wings and self._has_wings:
             for wing in ("right", "left"):
                 self._log_wing_markers(i, wing)
                 self._log_wing_strips(i, wing)
+
+        if self.show_body and self._has_dihedral_markers:
+            self._log_dihedral_markers(i)
 
         if self.show_axes:
             self._log_body_axes(i)
@@ -203,6 +234,26 @@ class FlapperLogger:
                 colors=[[0, 255, 0]],
             ),
         )
+
+    def _log_trail(self, i: int) -> None:
+        """Log the path since the previous sample; the blueprint keeps the last TRAIL_SECONDS."""
+        pt = _pt(self.df, "fb", i, self.prefix)
+        if np.any(np.isnan(pt)):
+            self._trail_prev = None
+            return
+        if self._trail_prev is not None:
+            rr.log(
+                "/flapper/trail",
+                rr.LineStrips3D([[self._trail_prev, pt]], radii=self.line_radius / 2, colors=TRAIL_COLOR),
+            )
+        self._trail_prev = pt
+
+    def _log_dihedral_markers(self, i: int) -> None:
+        for side, color in (("l", [0, 0, 255]), ("r", [255, 0, 0])):
+            rr.log(
+                f"/flapper/dihedral_{side}",
+                rr.Points3D(_pt(self.df, f"d{side}", i, self.prefix), colors=color, radii=[self.marker_radius]),
+            )
 
     def _log_position(self, i: int) -> None:
         pt = _pt(self.df, "fb", i, self.prefix)
@@ -404,16 +455,51 @@ class FlapperLogger:
 
 PROCESSED_BLUEPRINT = rrb.Blueprint(
     rrb.Horizontal(
-        rrb.Spatial3DView(origin="/flapper/", name="flapper"),
+        _trail_view(),
         rrb.Vertical(
             rrb.TimeSeriesView(origin="/rates/", name="body rates FRD [rad/s]"),
             rrb.TimeSeriesView(origin="/attitude/", name="attitude [rad]"),
             rrb.TimeSeriesView(origin="/position/", name="position NED [m]"),
+            rrb.TimeSeriesView(origin="/flapping_frequency/", name="flapping frequency [Hz]"),
             rrb.TimeSeriesView(origin="/velocity/", name="velocity NED [m/s]", visible=False),
+            rrb.TimeSeriesView(origin="/dihedral/", name="dihedral markers FRD [m]", visible=False),
         ),
     ),
     collapse_panels=False,
 )
+
+
+def _wing_strips(df: pd.DataFrame, side: str) -> np.ndarray | None:
+    """Outlines of the two wings of one side in the body FRD frame, shape (len(df), 2, 4, 3).
+
+    The wings open and close at the measured flapping frequency, starting from a clap. The
+    roots follow the dihedral marker of that side when the flight has one.
+    """
+    if RPM_COLUMNS[side] not in df:
+        return None
+    freq = rpm_to_freq(df[RPM_COLUMNS[side]])
+    if np.isnan(freq).all():
+        return None
+    time = df["time"].to_numpy()
+    phase = 2 * np.pi * np.concatenate([[0.0], np.cumsum(freq[:-1] * np.diff(time))])
+    theta = WING_STROKE / 2 * (1 - np.cos(phase))
+
+    sign = 1.0 if side == "right" else -1.0
+    root = np.tile(WING_ROOT * [1, sign, 1], (len(df), 1))
+    marker = [f"optitrack.frd.dihedral_{side}.{axis}" for axis in "xyz"]
+    if all(c in df for c in marker):
+        measured = df[marker].to_numpy()
+        seen = np.isfinite(measured).all(axis=1)
+        root[seen] = measured[seen]
+
+    chord = np.array([0.0, 0.0, WING_CHORD])  # down the body
+    root_bottom = root * [0, 1, 1] + chord  # the trailing edge root stays on the fuselage
+    wings = []
+    for k in (1.0, -1.0):  # the wing sweeping forward and the one sweeping backward
+        along = np.stack([k * np.sin(theta), sign * np.cos(theta), np.zeros_like(theta)], axis=1)
+        tip = root + WING_SPAN * along
+        wings.append(np.stack([root, tip, root + 0.75 * WING_SPAN * along + chord, root_bottom], axis=1))
+    return np.stack(wings, axis=1)
 
 
 def log_processed(df: pd.DataFrame) -> None:
@@ -423,9 +509,8 @@ def log_processed(df: pd.DataFrame) -> None:
     def series(path, values):
         rr.send_columns(path, indexes=[time], columns=rr.Scalars.columns(scalars=values))
 
-    # The gyro and locSrv are in x forward, y left, z up
+    # The gyro is in x forward, y left, z up
     gyro = np.radians(df[["onboard.gyro.x", "onboard.gyro.y", "onboard.gyro.z"]].to_numpy()) * [1, -1, -1]
-    loc = df[["onboard.locSrv.x", "onboard.locSrv.y", "onboard.locSrv.z"]].to_numpy() * [1, -1, -1]
 
     for i, axis in enumerate(("p", "q", "r")):
         series(f"/rates/{axis}/onboard", gyro[:, i])
@@ -433,9 +518,14 @@ def log_processed(df: pd.DataFrame) -> None:
     for angle in ("roll", "pitch", "yaw"):
         series(f"/attitude/{angle}", df[f"optitrack.ned.{angle}"])
     for i, axis in enumerate(("x", "y", "z")):
-        series(f"/position/{axis}/locSrv", loc[:, i])
-        series(f"/position/{axis}/optitrack", df[f"optitrack.ned.{axis}"])
+        series(f"/position/{axis}", df[f"optitrack.ned.{axis}"])
         series(f"/velocity/{axis}", df[f"optitrack.ned.vel{axis}"])
+        for side in ("left", "right"):
+            if f"optitrack.frd.dihedral_{side}.{axis}" in df:
+                series(f"/dihedral/{side}/{axis}", df[f"optitrack.frd.dihedral_{side}.{axis}"])
+    for side, col in RPM_COLUMNS.items():
+        if col in df:
+            series(f"/flapping_frequency/{side}", rpm_to_freq(df[col]))
 
     # Body pose in a NED world
     tracked = df["optitrack.ned.x"].notna()
@@ -455,10 +545,33 @@ def log_processed(df: pd.DataFrame) -> None:
         columns=rr.Transform3D.columns(translation=pos, quaternion=quat),
     )
 
+    # Trail: one segment per sample, of which the blueprint shows the last TRAIL_SECONDS
+    t = df.loc[tracked, "time"].to_numpy()
+    joined = np.diff(t) < 0.05  # no segment across a tracking gap
+    rr.log("/flapper/trail", rr.LineStrips3D.from_fields(radii=0.004, colors=TRAIL_COLOR), static=True)
+    rr.send_columns(
+        "/flapper/trail",
+        indexes=[rr.TimeColumn("time", duration=t[1:][joined])],
+        columns=rr.LineStrips3D.columns(strips=np.stack([pos[:-1], pos[1:]], axis=1)[joined]),
+    )
+
+    # Wings, in the body frame
+    for side, color in (("left", [0, 0, 255]), ("right", [255, 0, 0])):
+        strips = _wing_strips(df, side)
+        if strips is None:
+            continue
+        path = f"/flapper/body/wing_{side}"
+        rr.log(path, rr.LineStrips3D.from_fields(radii=0.002, colors=color), static=True)
+        rr.send_columns(
+            path,
+            indexes=[time],
+            columns=rr.LineStrips3D.columns(strips=strips.reshape(-1, 4, 3)).partition([2] * len(df)),
+        )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rerun visuals for flapper flight data")
-    parser.add_argument("flight", help="Flight from flights.yaml")
+    parser.add_argument("flight", help="Flight from flights.yaml: dataset/flight, or the flight name if unique")
     parser.add_argument(
         "--processed",
         action="store_true",

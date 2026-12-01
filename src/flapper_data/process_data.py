@@ -1,5 +1,6 @@
 import argparse
 import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -14,16 +15,18 @@ ONBOARD_RATE = 200  # Hz, nominal rate of the onboard log
 MAX_GAP = 0.05  # s, mocap dropouts longer than this are NaN in the output
 CHECK_CUTOFF = 5  # Hz, low-pass of the gyro and mocap rates compared to check the sync
 
-# Frames that moved more than this from the last good frame are rigid-body mis-solves,
-# e.g. an orientation flipped for a single frame, and are dropped
-JUMP_ANGLE = np.radians(20)  # rad, plus MAX_ANGULAR_RATE * time since the last good frame
-MAX_ANGULAR_RATE = np.radians(3000)  # rad/s
-JUMP_DISTANCE = 0.02  # m, plus MAX_SPEED * time since the last good frame
-MAX_SPEED = 10  # m/s
+# Frames whose pose is far from the median pose of the frames within JUMP_WINDOW are
+# rigid-body mis-solves, e.g. an orientation flipped for a few frames, and are dropped
+JUMP_WINDOW = 0.25  # s
+JUMP_ANGLE = np.radians(45)  # rad, median angle to the frames in the window
+JUMP_DISTANCE = 0.05  # m, distance to the median position in the window
 
-# Search ranges of the sync, around the initial guess
+# Dihedral marker positions further than this from their median position in the body
+# frame are mislabeled markers, and are dropped
+DIHEDRAL_RANGE = 0.03  # m
+
+# Search range of the clock scale of the sync, around the initial guess
 SCALE_RANGE = 0.005  # relative
-OFFSET_RANGE = 0.5  # s
 
 # Maps the Motive frame (Z forward, X left, Y up) to NED. The rigid body axes follow
 # the same convention, so the same matrix maps them to the FRD body frame.
@@ -35,6 +38,10 @@ EULER = ["ned.roll", "ned.pitch", "ned.yaw"]
 VEL_NED = ["ned.velx", "ned.vely", "ned.velz"]
 VEL_FRD = ["frd.velx", "frd.vely", "frd.velz"]
 RATES = ["frd.p", "frd.q", "frd.r"]
+DIHEDRALS = ["dihedral_left", "dihedral_right"]  # each with .x/.y/.z, prefixed with frd.
+
+# Onboard columns the sync needs; all the others are carried through as they are
+REQUIRED_ONBOARD = ["timestamp", "gyro.x", "gyro.y", "gyro.z", "controller.cmd_thrust"]
 
 
 def _long_gaps(tracked, max_frames):
@@ -47,20 +54,30 @@ def _long_gaps(tracked, max_frames):
     return mask
 
 
-def _mis_solves(t, pos, quat, tracked):
-    """Mask of the frames that jumped further from the last good frame than the drone can move."""
-    bad = np.zeros(len(t), dtype=bool)
-    valid = np.flatnonzero(tracked)
-    last = valid[0]
-    for k in valid[1:]:
-        dt = t[k] - t[last]
-        angle = 2 * np.arccos(min(1.0, abs(quat[k] @ quat[last])))
-        distance = np.linalg.norm(pos[k] - pos[last])
-        if angle > JUMP_ANGLE + MAX_ANGULAR_RATE * dt or distance > JUMP_DISTANCE + MAX_SPEED * dt:
-            bad[k] = True
-        else:
-            last = k
-    return bad
+def _mis_solves(pos, quat, tracked, fps):
+    """
+    Mask of the frames whose pose is far from the poses around them.
+
+    Comparing with the median over a window, instead of with the previous frame, also
+    catches runs of mis-solved frames, as long as they are shorter than half the window.
+    """
+    half = int(JUMP_WINDOW * fps / 2)
+    n = len(pos)
+    angles = np.full((n, 2 * half), np.nan)
+    window = np.full((n, 2 * half + 1, 3), np.nan)
+    window[:, half] = pos
+    for col, shift in enumerate([*range(-half, 0), *range(1, half + 1)]):
+        here = slice(max(0, -shift), n - max(0, shift))
+        there = slice(max(0, shift), n - max(0, -shift))
+        dots = np.abs(np.einsum("ij,ij->i", quat[here], quat[there]))
+        angles[here, col] = 2 * np.arccos(np.minimum(1, dots))
+        window[here, col + (shift > 0)] = pos[there]
+
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # windows without tracked frames
+        angle = np.nanmedian(angles, axis=1)
+        distance = np.linalg.norm(pos - np.nanmedian(window, axis=1), axis=1)
+        return tracked & ((angle > JUMP_ANGLE) | (distance > JUMP_DISTANCE))
 
 
 def mocap_states(mocap, fps, cutoff):
@@ -74,17 +91,21 @@ def mocap_states(mocap, fps, cutoff):
     Untracked and mis-solved frames are dropouts: they are interpolated before filtering,
     and the 'gap' column marks the ones in dropouts longer than MAX_GAP.
 
+    The dihedral markers, when the take has them, are expressed in the body frame using
+    the unfiltered pose of the same frame, and low-passed alike. Each has its own gap
+    column, e.g. 'frd.dihedral_left.gap'.
+
     Returns a DataFrame with the time, the POS, QUAT, VEL_NED, VEL_FRD and RATES columns,
     and the 'gap' column.
     """
     t = mocap["time"].to_numpy()
-    tracked = mocap.notna().all(axis=1).to_numpy()
+    tracked = mocap[["qx", "qy", "qz", "qw", "x", "y", "z"]].notna().all(axis=1).to_numpy()
 
     pos = mocap[["x", "y", "z"]].to_numpy() @ MOTIVE_TO_NED.T
     # The vector part of a quaternion rotates like a vector
     quat = np.column_stack([mocap["qw"], mocap[["qx", "qy", "qz"]].to_numpy() @ MOTIVE_TO_NED.T])
 
-    mis_solved = _mis_solves(t, pos, quat, tracked)
+    mis_solved = _mis_solves(pos, quat, tracked, fps)
     gap = _long_gaps(tracked & ~mis_solved, int(MAX_GAP * fps))
     print(f"Mocap dropouts: {(~tracked).sum()} untracked and {mis_solved.sum()} mis-solved frames, "
           f"{gap.sum()} of them in dropouts longer than {MAX_GAP} s")
@@ -97,11 +118,30 @@ def mocap_states(mocap, fps, cutoff):
     dots = np.einsum("ij,ij->i", quat[valid[1:]], quat[valid[:-1]])
     quat[valid] *= np.cumprod(np.r_[1, np.where(dots < 0, -1, 1)])[:, np.newaxis]
 
+    b, a = signal.butter(4, cutoff, fs=fps)
+
+    # Dihedral markers in the body frame, from the raw pose
+    dihedrals = {}
+    for name in DIHEDRALS:
+        cols = [f"{name}.{axis}" for axis in "xyz"]
+        if cols[0] not in mocap:
+            continue
+        marker = np.full((len(t), 3), np.nan)
+        raw_rot = R.from_quat(quat[valid], scalar_first=True)
+        marker[valid] = raw_rot.inv().apply(mocap[cols].to_numpy()[valid] @ MOTIVE_TO_NED.T - pos[valid])
+        labeled = ~np.isnan(marker).any(axis=1)
+        mislabeled = labeled & (np.linalg.norm(marker - np.nanmedian(marker, axis=0), axis=1) > DIHEDRAL_RANGE)
+        marker[mislabeled] = np.nan
+        marker_gap = _long_gaps(labeled & ~mislabeled, int(MAX_GAP * fps))
+        print(f"{name}: {(~labeled).sum()} frames without the marker and {mislabeled.sum()} mislabeled, "
+              f"{marker_gap.sum()} of them in dropouts longer than {MAX_GAP} s")
+        marker = pd.DataFrame(marker).interpolate(limit_direction="both").to_numpy()
+        dihedrals[name] = signal.filtfilt(b, a, marker, axis=0), marker_gap
+
     # Fill the dropouts, then low-pass
     pos = pd.DataFrame(pos).interpolate(limit_direction="both").to_numpy()
     quat = pd.DataFrame(quat).interpolate(limit_direction="both").to_numpy()
 
-    b, a = signal.butter(4, cutoff, fs=fps)
     pos = signal.filtfilt(b, a, pos, axis=0)
     quat = signal.filtfilt(b, a, quat, axis=0)
     quat /= np.linalg.norm(quat, axis=1, keepdims=True)
@@ -120,10 +160,13 @@ def mocap_states(mocap, fps, cutoff):
     states = pd.DataFrame(np.column_stack([pos, quat, vel_ned, vel_frd, rates]), columns=POS + QUAT + VEL_NED + VEL_FRD + RATES)
     states.insert(0, "time", t)
     states["gap"] = gap
+    for name, (marker, marker_gap) in dihedrals.items():
+        states[[f"frd.{name}.{axis}" for axis in "xyz"]] = marker
+        states[f"frd.{name}.gap"] = marker_gap
     return states
 
 
-def _xcorr(t_ref, ref, t_sig, sig, offset_range=None):
+def _xcorr(t_ref, ref, t_sig, sig):
     """
     Offset that best aligns sig with ref, so that ref(t + offset) ~ sig(t), and the
     correlation at that offset (summed over the columns).
@@ -140,10 +183,7 @@ def _xcorr(t_ref, ref, t_sig, sig, offset_range=None):
     corr = sum(signal.correlate(ref[:, i], sig[:, i], method="fft") for i in range(ref.shape[1]))
     offsets = signal.correlation_lags(len(ref), len(sig)) * dt + t_ref[0] - t_sig[0]
 
-    search = np.arange(1, len(corr) - 1)
-    if offset_range is not None:
-        search = search[(offsets[search] >= offset_range[0]) & (offsets[search] <= offset_range[1])]
-    k = search[np.argmax(corr[search])]
+    k = 1 + np.argmax(corr[1:-1])
 
     # Parabolic interpolation of the peak, for sub-sample resolution
     c0, c1, c2 = corr[k - 1 : k + 2]
@@ -156,9 +196,8 @@ def sync(onboard, states, cutoff):
     Fits the onboard clock to the mocap clock: mocap time = scale * onboard time + offset,
     with the onboard time starting at 0 at the first onboard sample.
 
-    The coarse offset comes from the position streamed to the drone (locSrv) and the
-    mocap position. Scale and offset are then found by maximising the cross-correlation
-    of the gyro and the mocap body rates, low-passed alike.
+    Scale and offset are found by maximising the cross-correlation of the gyro and the
+    mocap body rates, low-passed alike. The offset is searched over the whole take.
     """
     t_onboard = (onboard["timestamp"].to_numpy() - onboard["timestamp"].iloc[0]) / 1000
     t_mocap = states["time"].to_numpy()
@@ -166,18 +205,13 @@ def sync(onboard, states, cutoff):
     # Initial guess: the log runs at its nominal rate
     scale0 = 1 / (ONBOARD_RATE * np.mean(np.diff(t_onboard)))
 
-    # locSrv is in x forward, y left, z up
-    loc = onboard[["locSrv.x", "locSrv.y", "locSrv.z"]].to_numpy() * [1, -1, -1]
-    offset0, _ = _xcorr(t_mocap, states[POS].to_numpy(), scale0 * t_onboard, loc)
-
     # The gyro is in x forward, y left, z up, in deg/s
     gyro = np.radians(onboard[["gyro.x", "gyro.y", "gyro.z"]].to_numpy()) * [1, -1, -1]
     gyro = signal.filtfilt(*signal.butter(4, cutoff, fs=ONBOARD_RATE), gyro, axis=0)
     rates = states[RATES].to_numpy()
-    offset_range = (offset0 - OFFSET_RANGE, offset0 + OFFSET_RANGE)
 
     def best(scales):
-        fits = [(*_xcorr(t_mocap, rates, s * t_onboard, gyro, offset_range), s) for s in scales]
+        fits = [(*_xcorr(t_mocap, rates, s * t_onboard, gyro), s) for s in scales]
         offset, _, scale = max(fits, key=lambda fit: fit[1])
         return scale, offset
 
@@ -232,9 +266,17 @@ def merge(onboard, states, scale, offset):
 
     gap = np.interp(grid, t_mocap, states["gap"].astype(float)) > 0
     mocap.loc[gap] = np.nan
+    mocap = mocap[POS + QUAT + EULER + VEL_NED + VEL_FRD + RATES]
 
-    mocap = mocap[POS + QUAT + EULER + VEL_NED + VEL_FRD + RATES].add_prefix("optitrack.")
-    return pd.concat([merged, mocap], axis=1)
+    for name in DIHEDRALS:
+        cols = [f"frd.{name}.{axis}" for axis in "xyz"]
+        if cols[0] not in states:
+            continue
+        mocap[cols] = CubicSpline(t_mocap, states[cols].to_numpy())(grid)
+        marker_gap = np.interp(grid, t_mocap, states[f"frd.{name}.gap"].astype(float)) > 0
+        mocap.loc[gap | marker_gap, cols] = np.nan
+
+    return pd.concat([merged, mocap.add_prefix("optitrack.")], axis=1)
 
 
 def process(cfg):
@@ -242,6 +284,9 @@ def process(cfg):
         raise ValueError(f"mocap_cutoff_hz must be below {OUTPUT_RATE / 2} Hz")
 
     onboard = pd.read_csv(cfg.onboard_path)
+    missing = [col for col in REQUIRED_ONBOARD if col not in onboard]
+    if missing:
+        raise ValueError(f"{cfg.onboard_path} is missing the columns {', '.join(missing)}")
     mocap, fps = data_loader.read_mocap(cfg.mocap_path, cfg.rigid_body)
     print(f"Onboard: {cfg.onboard_path}, {len(onboard)} samples")
     print(f"Mocap:   {cfg.mocap_path}, {len(mocap)} frames at {fps:g} Hz")
@@ -269,9 +314,9 @@ def process(cfg):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Sync and merge the onboard and mocap data of a flight")
-    parser.add_argument("flights", nargs="*", help="Flights from flights.yaml (default: all)")
+    parser.add_argument("flights", nargs="*", help="Datasets, dataset/flight or flight names from flights.yaml (default: all)")
     args = parser.parse_args()
 
-    for flight in args.flights or data_loader.flights():
+    for flight in data_loader.resolve(args.flights):
         print(f"=== {flight}")
         process(data_loader.load(flight))

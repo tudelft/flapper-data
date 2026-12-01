@@ -5,48 +5,62 @@ Collection of scripts to process data captured with a Flapper Drone: the onboard
 
 ```bash
 uv sync                                                    # create the environment
-uv run src/flapper_data/data_loader.py                     # list the flights in flights.yaml
-uv run src/flapper_data/process_data.py lateral1_rl        # process one flight (no flight: all of them)
-uv run src/flapper_data/rerun_visuals.py lateral1_rl       # replay the mocap of a flight in the Rerun viewer
-uv run src/flapper_data/rerun_visuals.py lateral1_rl --processed  # replay the processed flight instead
-uv run src/flapper_data/utils/write_to_csv.py data/bin --outdir data/onboard  # decode the uSD-card logs in a directory to csv
-uv run src/flapper_data/utils/plot_onboard.py data/onboard/rllog07.csv        # plot the signals of onboard log csvs
-uv run src/flapper_data/utils/plot_rl.py data/onboard/rllog07.csv             # plot RL-controller flight logs
+uv run src/flapper_data/data_loader.py                     # list the datasets and flights in flights.yaml
+uv run src/flapper_data/process_data.py inplane/lateral_slow01  # process one flight
+uv run src/flapper_data/process_data.py inplane                 # process every flight of a dataset (no argument: all datasets)
+uv run src/flapper_data/rerun_visuals.py inplane/lateral_slow01 # replay the mocap of a flight in the Rerun viewer
+uv run src/flapper_data/rerun_visuals.py inplane/lateral_slow01 --processed  # replay the processed flight instead
+uv run src/flapper_data/utils/write_to_csv.py ../datasets/Bluejay/inplane/onboard/bin --outdir ../datasets/Bluejay/inplane/onboard  # decode the uSD-card logs in a directory to csv
+uv run src/flapper_data/utils/plot_onboard.py ../datasets/Bluejay/inplane/onboard/circle_01.csv  # plot the signals of onboard log csvs
+uv run src/flapper_data/utils/plot_rl.py <log>.csv                            # plot RL-controller flight logs
 ```
 
-Run everything from the repository root: the data paths are relative to the current directory.
+A flight is named `dataset/flight`; the bare flight name also works when no other dataset has a flight of that name. The dataset folders in `flights.yaml` are relative to `flights.yaml` itself, so they don't depend on the current directory; the paths given to the `utils` scripts are relative to the current directory.
 
 ## Data layout
 
+The data lives outside the repository, one folder per dataset (a measurement campaign), e.g. `../datasets/Bluejay/inplane`:
+
 ```
-data/                                 # not tracked by git
+<dataset folder>/
 ├── onboard/
-│   └── <log>.csv                     # e.g. rllog07.csv, decoded uSD-card log
+│   └── <log>.csv                     # e.g. lateral_slow01.csv, decoded uSD-card log
 ├── mocap/
-│   └── <take>.csv                    # e.g. lateral1_rl.csv, OptiTrack (Motive) export
+│   └── <take>.csv                    # e.g. lateral_slow01.csv, OptiTrack (Motive) export
 └── processed/
     └── <flight>.csv                  # written by process_data
 ```
 
-- **onboard/\<log\>.csv**: Crazyflie log at a nominal 200 Hz. It must contain `timestamp` (ms), `gyro.x/y/z` (deg/s), `locSrv.x/y/z` (the position streamed to the drone) and `controller.cmd_thrust`. All columns are carried through to the output unchanged.
-- **mocap/\<take\>.csv**: Motive CSV export at 360 Hz (tested with format version 1.23, Y up). Only the pose of the drone's rigid body (`flapper_rl` by default) is used.
+`flights.yaml` lists the datasets, with their folder and flights. A flight's `onboard` log and `mocap` take default to the flight name, so only the exceptions are spelled out:
+
+```yaml
+datasets:
+  inplane:
+    folder: ../datasets/Bluejay/inplane
+    flights:
+      lateral_slow01: {}                                     # onboard/lateral_slow01.csv + mocap/lateral_slow01.csv
+      longitudinal_slow01: {mocap: longitudinal_slow01_dihedral}
+```
+
+- **onboard/\<log\>.csv**: Crazyflie log at a nominal 200 Hz. It must contain `timestamp` (ms), `gyro.x/y/z` (deg/s) and `controller.cmd_thrust`; `process_data` stops with the names of any that are missing. All columns are carried through to the output unchanged, so datasets can log different variables; the `inplane` logs also hold the controller attitude, the accelerometer, the attitude streamed to the drone (`locSrv.qx/qy/qz/qw`), the motor commands and the RPM of the two flapping motors.
+- **mocap/\<take\>.csv**: Motive CSV export at 240 Hz (tested with format version 1.23, Y up), with the rotation as Euler angles or as a quaternion. The pose of the drone's rigid body (`FlapperRL` by default) is used and, in the takes that have them, the two labeled markers on the dihedral arms (`dihedral:left`/`dihedral:right`). The `<take>_dihedral.csv` files are a second export of `<take>.csv` with those markers added.
 
 ## Files
 
 | File | What it does |
 |---|---|
-| `flights.yaml` | Pairs each onboard log with the mocap take of the same flight, plus the processing settings (rigid body name, mocap low-pass). |
+| `flights.yaml` | Groups the flights by dataset folder and pairs each onboard log with the mocap take of the same flight, plus the processing settings (rigid body name, mocap low-pass), overridable per dataset and per flight. |
 | `src/flapper_data/process_data.py` | Main pipeline, described below. |
-| `src/flapper_data/rerun_visuals.py` | Replays a flight in the [Rerun](https://rerun.io) viewer. From the raw mocap: body markers, body axes and position, plus the wing markers, dihedral angle and flapping frequency when the wing rigid bodies were recorded (`FlapperLeftWing`/`FlapperRightWing`, older recordings only). With `--processed`: body pose and trajectory, onboard gyro vs OptiTrack body rates, attitude, position and velocity. |
+| `src/flapper_data/rerun_visuals.py` | Replays a flight in the [Rerun](https://rerun.io) viewer. From the raw mocap: body markers, body axes and position, the dihedral markers when the take has them, plus the wing markers, dihedral angle and flapping frequency when the wing rigid bodies were recorded (`FlapperLeftWing`/`FlapperRightWing`, oldest recordings only). With `--processed`: body pose and trajectory, onboard gyro vs OptiTrack body rates, attitude, position, velocity, the dihedral markers, and the flapping frequency of each wing pair (from the logged motor RPM, which also drives the wing animation). |
 | `src/flapper_data/data_loader.py` | Reads `flights.yaml`, and the rigid-body pose and markers from the Motive export. Run it to list the flights. |
 | `src/flapper_data/utils/write_to_csv.py` | Decodes every Crazyflie uSD-card binary log in a directory (recognised by the format's magic byte) to `<log>.csv`, using `cfusdlog.py`. Existing csvs are skipped. |
-| `src/flapper_data/utils/plot_onboard.py` | Plots all signals of onboard log csvs. |
-| `src/flapper_data/utils/plot_rl.py` | Plots RL-controller flight log csvs in the `flapper_rl` sim frame, with the fig8 gate crossings and the window where the NN is in control. |
+| `src/flapper_data/utils/plot_onboard.py` | Plots all signals of onboard log csvs, with the motor RPM converted to flapping frequency. |
+| `src/flapper_data/utils/plot_rl.py` | Plots RL-controller flight log csvs (logs with the `stateEstimate.*` columns, not the ones in `flights.yaml`) in the `flapper_rl` sim frame, with the fig8 gate crossings and the window where the NN is in control. |
 
 ## Processing
 
-1. **OptiTrack, at 360 Hz.** The rigid-body pose is rotated from the Motive frame to NED (body axes FRD). Frames where the rigid body is not tracked or is mis-solved (e.g. orientation flipped for a single frame) are dropped and interpolated. Position and quaternion are low-passed (zero phase, `mocap_cutoff_hz`, 30 Hz by default, above the ~16 Hz flapping frequency), then differentiated: the velocity by central differences, the body rates from the relative rotation between neighbouring frames.
-2. **Sync.** The onboard timestamps are not accurate: the onboard clock runs ~1.1% slow compared to OptiTrack. The pipeline fits `mocap time = scale * onboard time + offset`: a coarse offset from cross-correlating `locSrv` with the OptiTrack position, then scale and offset maximising the cross-correlation of the gyro with the OptiTrack body rates. It prints the result and the gyro/OptiTrack correlation while flying (low-passed at 5 Hz), which should be close to 1. If the sync fails, `clock_scale` and `time_offset` can be set per flight in `flights.yaml`.
+1. **OptiTrack, at 240 Hz.** The rigid-body pose is rotated from the Motive frame to NED (body axes FRD). Frames where the rigid body is not tracked or is mis-solved (e.g. orientation flipped for a few frames: the pose is far from the median pose of the surrounding 0.25 s) are dropped and interpolated. Position and quaternion are low-passed (zero phase, `mocap_cutoff_hz`, 30 Hz by default, above the ~16 Hz flapping frequency), then differentiated: the velocity by central differences, the body rates from the relative rotation between neighbouring frames. The dihedral markers are expressed in the body frame with the unfiltered pose of the same frame, mislabeled ones (more than 3 cm from their median position) are dropped, and they are low-passed like the pose.
+2. **Sync.** The onboard timestamps are not accurate: the onboard clock runs ~1.1% slow compared to OptiTrack. The pipeline fits `mocap time = scale * onboard time + offset`: the scale and offset that maximise the cross-correlation of the gyro with the OptiTrack body rates, with the offset searched over the whole take. It prints the result and the gyro/OptiTrack correlation while flying (low-passed at 5 Hz), which should be close to 1. If the sync fails, `clock_scale` and `time_offset` can be set per flight in `flights.yaml`.
 3. **Merge, at 200 Hz.** The output covers the time both systems were recording, on a uniform 200 Hz grid. Each row takes the nearest onboard sample, unchanged (the log runs at ~199.8 Hz, so a sample is repeated every few seconds), and the OptiTrack states interpolated at that time.
 
 ## Output
@@ -59,5 +73,6 @@ Each row of `<flight>.csv` is one 200 Hz sample; `time` starts at 0 s. The other
 - `optitrack.ned.velx/vely/velz` [m/s]: velocity in NED.
 - `optitrack.frd.velx/vely/velz` [m/s]: velocity in the body frame.
 - `optitrack.frd.p/q/r` [rad/s]: body rates.
+- `optitrack.frd.dihedral_left.x/y/z`, `optitrack.frd.dihedral_right.x/y/z` [m]: position of the dihedral markers in the body frame, relative to the rigid-body origin. Only for the flights whose take has these markers.
 
-Rows that fall in a mocap dropout longer than 0.05 s have NaN OptiTrack columns.
+Rows that fall in a mocap dropout longer than 0.05 s have NaN OptiTrack columns; the same holds for the columns of a dihedral marker while it is not seen.

@@ -3,8 +3,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
+from scipy.spatial.transform import Rotation as R
 
 _FLIGHTS_YAML = Path(__file__).resolve().parents[2] / "flights.yaml"
 
@@ -14,9 +16,19 @@ _WING_PREFIX = {
     "FlapperRightWing": "fbrw",
 }
 
+# Labeled markers on the two dihedral arms; the marker set is called 'dihedral' or
+# 'dihedrals' depending on the take
+_DIHEDRAL_MARKERS = {f"{name}:{side}": side for name in ("dihedral", "dihedrals") for side in ("left", "right")}
+
+# Flapping motors: m2 drives the left wings, m4 the right ones. The Bluejay firmware logs
+# their speed as motor.m2_rpm / motor.m4_rpm, see rpm_to_freq
+GEAR_RATIO = 2000 / 121  # motor revolutions per wing stroke
+RPM_DROPOUT = 65535  # logged by the firmware when no RPM reading is available
+
 
 @dataclass
 class Config:
+    dataset: str
     flight: str
     onboard_path: str
     mocap_path: str
@@ -27,27 +39,86 @@ class Config:
     time_offset: float | None = None
 
 
-def _read_yaml() -> dict:
-    with open(_FLIGHTS_YAML) as f:
+def _read_yaml(yaml_path: Path) -> dict:
+    with open(yaml_path) as f:
         return yaml.safe_load(f)
 
 
-def flights() -> list[str]:
-    """Names of the flights listed in flights.yaml."""
-    return list(_read_yaml()["flights"])
+def _datasets(data: dict) -> dict:
+    """The datasets of flights.yaml, with flights: {} when a dataset lists none."""
+    return {name: {**block, "flights": block.get("flights") or {}} for name, block in (data.get("datasets") or {}).items()}
 
 
-def load(flight: str) -> Config:
-    """Build the Config of a flight from flights.yaml."""
-    data = _read_yaml()
-    if flight not in data["flights"]:
-        raise KeyError(f"Flight '{flight}' is not listed in {_FLIGHTS_YAML.name}")
-    settings = {**data["defaults"], **data["flights"][flight]}
+def _folder(yaml_path: Path, dataset: str, block: dict) -> Path:
+    """Folder of a dataset; a relative one is taken from the directory of flights.yaml."""
+    if "folder" not in block:
+        raise KeyError(f"Dataset '{dataset}' in {yaml_path} has no folder")
+    return (yaml_path.parent / Path(block["folder"]).expanduser()).resolve()
+
+
+def flights(yaml_path: Path = _FLIGHTS_YAML) -> list[str]:
+    """All flights in flights.yaml, as dataset/flight."""
+    return [f"{name}/{flight}" for name, block in _datasets(_read_yaml(yaml_path)).items() for flight in block["flights"]]
+
+
+def _match(name: str, all_flights: list[str], datasets: dict) -> list[str]:
+    """The flights a command-line name stands for: a dataset, dataset/flight, or a flight name."""
+    if "/" in name:
+        return [name] if name in all_flights else []
+    matches = [f for f in all_flights if f.split("/", 1)[1] == name]
+    if name in datasets:
+        if matches:
+            raise ValueError(f"'{name}' is both a dataset and the flight {', '.join(matches)}: use dataset/flight")
+        return [f for f in all_flights if f.split("/", 1)[0] == name]
+    if len(matches) > 1:
+        raise ValueError(f"Flight '{name}' is in several datasets: use one of {', '.join(matches)}")
+    return matches
+
+
+def resolve(names: list[str], yaml_path: Path = _FLIGHTS_YAML) -> list[str]:
+    """
+    Expand command-line names to dataset/flight, in order and without repeats.
+
+    A name is a dataset (all its flights), dataset/flight, or a flight name that is
+    unique across the datasets. No names means all the flights.
+    """
+    all_flights = flights(yaml_path)
+    if not names:
+        return all_flights
+    datasets = _datasets(_read_yaml(yaml_path))
+    resolved = []
+    for name in names:
+        matches = _match(name, all_flights, datasets)
+        if not matches:
+            raise KeyError(f"'{name}' is not a dataset or flight in {yaml_path}")
+        resolved += [f for f in matches if f not in resolved]
+    return resolved
+
+
+def load(flight: str, yaml_path: Path = _FLIGHTS_YAML) -> Config:
+    """Build the Config of a flight (dataset/flight, or a unique flight name) from flights.yaml."""
+    data = _read_yaml(yaml_path)
+    datasets = _datasets(data)
+    matches = _match(flight, flights(yaml_path), {})
+    if not matches:
+        raise KeyError(f"Flight '{flight}' is not listed in {yaml_path}")
+    dataset, flight = matches[0].split("/", 1)
+    block = datasets[dataset]
+    dataset_settings = {k: v for k, v in block.items() if k not in ("folder", "flights")}
+    settings = {
+        "onboard": flight,
+        "mocap": flight,
+        **(data.get("defaults") or {}),
+        **dataset_settings,
+        **(block["flights"][flight] or {}),
+    }
+    folder = _folder(yaml_path, dataset, block)
     return Config(
+        dataset=dataset,
         flight=flight,
-        onboard_path=f"data/onboard/{settings['onboard']}.csv",
-        mocap_path=f"data/mocap/{settings['mocap']}.csv",
-        processed_path=f"data/processed/{flight}.csv",
+        onboard_path=str(folder / "onboard" / f"{settings['onboard']}.csv"),
+        mocap_path=str(folder / "mocap" / f"{settings['mocap']}.csv"),
+        processed_path=str(folder / "processed" / f"{flight}.csv"),
         rigid_body=settings["rigid_body"],
         mocap_cutoff_hz=float(settings["mocap_cutoff_hz"]),
         clock_scale=settings.get("clock_scale"),
@@ -55,8 +126,8 @@ def load(flight: str) -> Config:
     )
 
 
-def _read_mocap_header(path: str) -> tuple[list, float]:
-    """Return the 7 header rows of a Motive CSV export and its capture frame rate."""
+def _read_mocap_header(path: str) -> tuple[list, dict]:
+    """Return the 7 header rows of a Motive CSV export and its metadata (the first row)."""
     with open(path) as f:
         reader = csv.reader(f)
         rows = [next(reader) for _ in range(7)]
@@ -64,7 +135,24 @@ def _read_mocap_header(path: str) -> tuple[list, float]:
     metadata = dict(zip(rows[0][::2], rows[0][1::2]))
     if metadata["Format Version"] != "1.23":
         print(f"Warning: {path} has format version {metadata['Format Version']}, only 1.23 is tested")
-    return rows, float(metadata["Capture Frame Rate"])
+    return rows, metadata
+
+
+def _quaternion(data: pd.DataFrame, prefix: str, rotation_type: str) -> pd.DataFrame:
+    """Make sure the rotation columns <prefix>x/y/z/w hold a quaternion.
+
+    Motive exports the rotation either as a quaternion or as Euler angles in degrees
+    (intrinsic, in the order of 'Rotation Type', e.g. ZYX); the latter are converted.
+    Untracked frames stay NaN.
+    """
+    if rotation_type == "Quaternion":
+        return data
+    angles = data[[f"{prefix}{axis.lower()}" for axis in rotation_type]].to_numpy()
+    tracked = ~np.isnan(angles).any(axis=1)
+    quat = np.full((len(data), 4), np.nan)
+    quat[tracked] = R.from_euler(rotation_type, angles[tracked], degrees=True).as_quat()
+    data[[f"{prefix}{axis}" for axis in "xyzw"]] = quat
+    return data
 
 
 def read_mocap_markers(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]:
@@ -73,15 +161,19 @@ def read_mocap_markers(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]
     The drone rigid body gets the prefix 'fb'; the wing rigid bodies of older
     recordings get 'fblw' and 'fbrw'. Other rigid bodies and unlabeled markers
     are ignored. Columns are named e.g. fbx (position), fbqx (quaternion) and
-    fb1x (marker 1), in the Motive frame. Returns them with the time column, and
-    the capture frame rate.
+    fb1x (marker 1), in the Motive frame. The dihedral markers, when the take has
+    them, are named dlx/dly/dlz (left) and drx/dry/drz (right). Returns them with
+    the time column, and the capture frame rate.
     """
-    rows, fps = _read_mocap_header(path)
+    rows, metadata = _read_mocap_header(path)
     prefixes = {rigid_body: "fb", **_WING_PREFIX}
 
     # Rows 2, 3, 5 and 6 hold the type, name, measure (Rotation/Position) and axis of each column
     cols = {1: "time"}
     for i, (typ, name, measure, axis) in enumerate(zip(rows[2], rows[3], rows[5], rows[6])):
+        if typ == "Marker" and name in _DIHEDRAL_MARKERS:
+            cols[i] = f"d{_DIHEDRAL_MARKERS[name][0]}{axis.lower()}"  # e.g. dlx
+            continue
         body = name.split(":")[0]
         if body not in prefixes:
             continue
@@ -94,8 +186,11 @@ def read_mocap_markers(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]
             marker_num = int(re.search(r"(\d+)$", name).group(1))
             cols[i] = f"{prefix}{marker_num}{ax}"  # e.g. fb1x
 
-    data = pd.read_csv(path, skiprows=7, header=None, usecols=list(cols))
-    return data.rename(columns=cols), fps
+    data = pd.read_csv(path, skiprows=7, header=None, usecols=list(cols)).rename(columns=cols)
+    for prefix in set(prefixes.values()):
+        if f"{prefix}qx" in data:
+            data = _quaternion(data, f"{prefix}q", metadata["Rotation Type"])
+    return data, float(metadata["Capture Frame Rate"])
 
 
 def read_mocap(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]:
@@ -104,23 +199,43 @@ def read_mocap(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]:
     Returns a DataFrame with the columns time, qx, qy, qz, qw, x, y, z in the
     Motive frame (Y up), and the capture frame rate. Frames where the rigid body
     was not tracked are NaN.
-    """
-    rows, fps = _read_mocap_header(path)
 
-    # Rows 3, 5 and 6 hold the name, measure (Rotation/Position) and axis of each column
-    names, measures, axes = rows[3], rows[5], rows[6]
+    When the take has the dihedral markers, their positions are appended as
+    dihedral_left.x/y/z and dihedral_right.x/y/z, in the Motive frame as well.
+    """
+    rows, metadata = _read_mocap_header(path)
+
+    # Rows 2, 3, 5 and 6 hold the type, name, measure (Rotation/Position) and axis of each column
     cols = {}
-    for i, (name, measure, axis) in enumerate(zip(names, measures, axes)):
-        if name == rigid_body:
+    for i, (typ, name, measure, axis) in enumerate(zip(rows[2], rows[3], rows[5], rows[6])):
+        if typ == "Rigid Body" and name == rigid_body and measure in ("Rotation", "Position"):
             prefix = "q" if measure == "Rotation" else ""
             cols[i] = f"{prefix}{axis.lower()}"
-    if not cols:
+        elif typ == "Marker" and name in _DIHEDRAL_MARKERS:
+            cols[i] = f"dihedral_{_DIHEDRAL_MARKERS[name]}.{axis.lower()}"
+    if "x" not in cols.values():
         raise ValueError(f"Rigid body '{rigid_body}' not found in {path}")
 
     data = pd.read_csv(path, skiprows=7, header=None, usecols=[1, *cols])
-    data = data.rename(columns={1: "time", **cols})
-    return data[["time", "qx", "qy", "qz", "qw", "x", "y", "z"]], fps
+    data = _quaternion(data.rename(columns={1: "time", **cols}), "q", metadata["Rotation Type"])
+    markers = [c for c in data.columns if c.startswith("dihedral_")]
+    return data[["time", "qx", "qy", "qz", "qw", "x", "y", "z", *markers]], float(metadata["Capture Frame Rate"])
+
+
+def rpm_to_freq(rpm) -> np.ndarray:
+    """Flapping motor speed in RPM (before the gearbox) -> wing stroke frequency in Hz.
+
+    RPM_DROPOUT and NaN samples are linearly interpolated from the neighbouring valid
+    readings (nearest valid reading at the edges); all NaN if there is none.
+    """
+    rpm = np.asarray(rpm, dtype=float)
+    valid = np.isfinite(rpm) & (rpm != RPM_DROPOUT)
+    if not valid.any():
+        return np.full(len(rpm), np.nan)
+    idx = np.arange(len(rpm))
+    return np.interp(idx, idx[valid], rpm[valid]) / 60.0 / GEAR_RATIO
 
 
 if __name__ == "__main__":
-    print(*flights())
+    for name, block in _datasets(_read_yaml(_FLIGHTS_YAML)).items():
+        print(f"{name} ({_folder(_FLIGHTS_YAML, name, block)}):", *block["flights"])
