@@ -105,13 +105,10 @@ def load(flight: str, yaml_path: Path = _FLIGHTS_YAML) -> Config:
     dataset, flight = matches[0].split("/", 1)
     block = datasets[dataset]
     dataset_settings = {k: v for k, v in block.items() if k not in ("folder", "flights")}
-    settings = {
-        "onboard": flight,
-        "mocap": flight,
-        **(data.get("defaults") or {}),
-        **dataset_settings,
-        **(block["flights"][flight] or {}),
-    }
+    settings = {**(data.get("defaults") or {}), **dataset_settings, **(block["flights"][flight] or {})}
+    missing = [field for field in ("onboard", "mocap") if field not in settings]
+    if missing:
+        raise KeyError(f"Flight '{dataset}/{flight}' in {yaml_path} has no {' and no '.join(missing)} file")
     folder = _folder(yaml_path, dataset, block)
     return Config(
         dataset=dataset,

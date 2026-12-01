@@ -7,8 +7,8 @@
 # and the processed flight is written to <folder>/processed/<flight>.csv.
 # A relative folder is taken from the directory of this file.
 #
-# `onboard` and `mocap` default to the flight name, so a flight whose log and take
-# share its name is just `name: {}`. Several flights can use the same take.
+# Every flight names both files, `onboard` and `mocap`. Several flights can use the
+# same take.
 #
 # Settings under `defaults` apply to every flight; a dataset can override them for its
 # flights (next to `folder`), and a flight can override any of them.
@@ -31,32 +31,32 @@ datasets:
     # The *_dihedral takes are a second export of the same take, with the two dihedral
     # markers labeled on top of the same rigid body data.
     flights:
-      longitudinal_slow01:   {mocap: longitudinal_slow01_dihedral}
-      longitudinal_medium01: {mocap: longitudinal_medium01_dihedral}
-      longitudinal_fast01:   {mocap: longitudinal_fast01_dihedral}
-      longitudinal_fast02:   {mocap: longitudinal_fast02_dihedral}
-      lateral_slow01:        {}
-      lateral_medium01:      {}
-      lateral_fast01:        {}
-      climb_slow01:          {}
-      climb_slow02:          {}
-      climb_slow03:          {onboard: climb_slow03_CORRUPTED}  # log marked as corrupted
-      climb_slow04:          {}
-      yaw_slow01:            {}
-      yaw_slow02:            {}
-      circle_01:             {}  # has the dihedral markers
-      circle_02:             {}
+      longitudinal_slow01:   {onboard: longitudinal_slow01,    mocap: longitudinal_slow01_dihedral}
+      longitudinal_medium01: {onboard: longitudinal_medium01,  mocap: longitudinal_medium01_dihedral}
+      longitudinal_fast01:   {onboard: longitudinal_fast01,    mocap: longitudinal_fast01_dihedral}
+      longitudinal_fast02:   {onboard: longitudinal_fast02,    mocap: longitudinal_fast02_dihedral}
+      lateral_slow01:        {onboard: lateral_slow01,         mocap: lateral_slow01}
+      lateral_medium01:      {onboard: lateral_medium01,       mocap: lateral_medium01}
+      lateral_fast01:        {onboard: lateral_fast01,         mocap: lateral_fast01}
+      climb_slow01:          {onboard: climb_slow01,           mocap: climb_slow01}
+      climb_slow02:          {onboard: climb_slow02,           mocap: climb_slow02}
+      climb_slow03:          {onboard: climb_slow03_CORRUPTED, mocap: climb_slow03}  # log marked as corrupted
+      climb_slow04:          {onboard: climb_slow04,           mocap: climb_slow04}
+      yaw_slow01:            {onboard: yaw_slow01,             mocap: yaw_slow01}
+      yaw_slow02:            {onboard: yaw_slow02,             mocap: yaw_slow02}
+      circle_01:             {onboard: circle_01,              mocap: circle_01}  # has the dihedral markers
+      circle_02:             {onboard: circle_02,              mocap: circle_02}
     # Onboard logs without a take of their flight:
     #   trial_nomocap01
 
   thrust_estimation:
     folder: ../datasets/Bluejay/thrust_estimation
-    # Named after the takes; the onboard logs are thrust<NN>
+    # Named after the takes
     flights:
-      hover_m0:          {onboard: thrust09}  # the rigid body origin may have been moved in Motive
-      hover_m1:          {onboard: thrust11}  # very good
-      hover_m2:          {onboard: thrust12}  # thought corrupted, but syncs well; battery nearly empty (pm.vbat < 6 V from 11 s, < 5 V from 24 s, flight ends at 28 s)
-      zsteps_m2_charged: {onboard: thrust13}
-      hover_m2_new:      {onboard: thrust14}  # good hovering, slightly wobbly
+      hover_m0:          {onboard: thrust09, mocap: hover_m0}           # the rigid body origin may have been moved in Motive
+      hover_m1:          {onboard: thrust11, mocap: hover_m1}           # very good
+      hover_m2:          {onboard: thrust12, mocap: hover_m2}           # thought corrupted, but syncs well; battery nearly empty (pm.vbat < 6 V from 11 s, < 5 V from 24 s, flight ends at 28 s)
+      zsteps_m2_charged: {onboard: thrust13, mocap: zsteps_m2_charged}
+      hover_m2_new:      {onboard: thrust14, mocap: hover_m2_new}       # good hovering, slightly wobbly
     # Onboard logs without a take of their flight:
     #   thrust00 to thrust08, thrust10

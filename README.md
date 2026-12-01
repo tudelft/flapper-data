@@ -31,15 +31,15 @@ The data lives outside the repository, one folder per dataset (a measurement cam
     └── <flight>.csv                  # written by process_data
 ```
 
-`flights.yaml` lists the datasets, with their folder and flights. A flight's `onboard` log and `mocap` take default to the flight name, so only the exceptions are spelled out:
+`flights.yaml` lists the datasets, with their folder and flights. Every flight names its `onboard` log and its `mocap` take; several flights can use the same take:
 
 ```yaml
 datasets:
   inplane:
     folder: ../datasets/Bluejay/inplane
     flights:
-      lateral_slow01: {}                                     # onboard/lateral_slow01.csv + mocap/lateral_slow01.csv
-      longitudinal_slow01: {mocap: longitudinal_slow01_dihedral}
+      lateral_slow01:      {onboard: lateral_slow01,      mocap: lateral_slow01}  # onboard/lateral_slow01.csv + mocap/lateral_slow01.csv
+      longitudinal_slow01: {onboard: longitudinal_slow01, mocap: longitudinal_slow01_dihedral}
 ```
 
 - **onboard/\<log\>.csv**: Crazyflie log at a nominal 200 Hz. It must contain `timestamp` (ms), `gyro.x/y/z` (deg/s) and `controller.cmd_thrust`; `process_data` stops with the names of any that are missing. All columns are carried through to the output unchanged, so datasets can log different variables; the `inplane` logs also hold the controller attitude, the accelerometer, the attitude streamed to the drone (`locSrv.qx/qy/qz/qw`), the motor commands and the RPM of the two flapping motors.

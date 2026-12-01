@@ -47,10 +47,10 @@ datasets:
   flights), `dataset/flight`, or a bare flight name when it is unique across datasets;
   an ambiguous bare name is an error listing the matches. `process_data.py` with no
   argument processes everything. `data_loader.py` lists the flights grouped by dataset.
-- Pairing: `onboard` and `mocap` default to the flight name, so a flight whose log and
-  take share its name is listed as `lateral_slow01: {}`; only the exceptions spell
-  out the files (e.g. `climb_slow03: {onboard: climb_slow03_CORRUPTED}`). Several
-  flights can point at the same take.
+- Pairing: every flight names both files, `{onboard: ..., mocap: ...}`, and a flight
+  missing either is an error. (A first version defaulted both to the flight name;
+  dropped because the entries then read differently per dataset and a forgotten
+  field silently picked `<flight>.csv`.) Several flights can point at the same take.
 - Onboard columns: the onboard log is carried through as is, so campaigns can log
   different variables. The pipeline needs only `timestamp`, `gyro.x/y/z` and
   `controller.cmd_thrust`; `process` checks for them up front and names the missing

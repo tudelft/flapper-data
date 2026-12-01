@@ -12,8 +12,13 @@ def write_yaml(path, datasets, defaults=None):
     return path
 
 
+def pair(name):
+    """A flight entry whose onboard log and take are both named name."""
+    return {"onboard": name, "mocap": name}
+
+
 def test_relative_folder_resolves_against_yaml(tmp_path):
-    y = write_yaml(tmp_path / "cfg" / "flights.yaml", {"ds1": {"folder": "../ds", "flights": {"f1": {}}}})
+    y = write_yaml(tmp_path / "cfg" / "flights.yaml", {"ds1": {"folder": "../ds", "flights": {"f1": pair("f1")}}})
     cfg = load("ds1/f1", y)
     assert cfg.dataset == "ds1"
     assert cfg.flight == "f1"
@@ -23,25 +28,24 @@ def test_relative_folder_resolves_against_yaml(tmp_path):
 
 
 def test_absolute_folder(tmp_path):
-    y = write_yaml(tmp_path / "cfg" / "flights.yaml", {"ds1": {"folder": str(tmp_path / "abs"), "flights": {"f1": {}}}})
+    y = write_yaml(tmp_path / "cfg" / "flights.yaml", {"ds1": {"folder": str(tmp_path / "abs"), "flights": {"f1": pair("f1")}}})
     cfg = load("ds1/f1", y)
     assert cfg.onboard_path == str(tmp_path / "abs" / "onboard" / "f1.csv")
     assert cfg.processed_path == str(tmp_path / "abs" / "processed" / "f1.csv")
 
 
-def test_files_default_to_flight_name(tmp_path):
-    y = write_yaml(tmp_path / "flights.yaml", {"ds1": {"folder": "ds", "flights": {"f1": None, "f2": {"mocap": "take2"}}}})
-    f1, f2 = load("ds1/f1", y), load("ds1/f2", y)
-    assert f1.onboard_path == str(tmp_path / "ds" / "onboard" / "f1.csv")
-    assert f1.mocap_path == str(tmp_path / "ds" / "mocap" / "f1.csv")
-    assert f2.onboard_path == str(tmp_path / "ds" / "onboard" / "f2.csv")
-    assert f2.mocap_path == str(tmp_path / "ds" / "mocap" / "take2.csv")
+def test_file_names_from_entry(tmp_path):
+    y = write_yaml(tmp_path / "flights.yaml", {"ds1": {"folder": "ds", "flights": {"f1": {"onboard": "log1", "mocap": "take1"}}}})
+    cfg = load("ds1/f1", y)
+    assert cfg.onboard_path == str(tmp_path / "ds" / "onboard" / "log1.csv")
+    assert cfg.mocap_path == str(tmp_path / "ds" / "mocap" / "take1.csv")
+    assert cfg.processed_path == str(tmp_path / "ds" / "processed" / "f1.csv")
 
 
 def test_settings_merge(tmp_path):
     y = write_yaml(
         tmp_path / "flights.yaml",
-        {"ds1": {"folder": "ds", "rigid_body": "B", "flights": {"f1": {"mocap_cutoff_hz": 20}, "f2": {}}}},
+        {"ds1": {"folder": "ds", "rigid_body": "B", "flights": {"f1": {"mocap_cutoff_hz": 20, **pair("f1")}, "f2": pair("f2")}}},
         defaults={"rigid_body": "A", "mocap_cutoff_hz": 30},
     )
     f1, f2 = load("ds1/f1", y), load("ds1/f2", y)
@@ -54,8 +58,8 @@ def two_datasets(tmp_path, b_flights=("g1",)):
     return write_yaml(
         tmp_path / "flights.yaml",
         {
-            "a": {"folder": "a", "flights": {"f1": {}, "f2": {}}},
-            "b": {"folder": "b", "flights": {name: {} for name in b_flights}},
+            "a": {"folder": "a", "flights": {"f1": pair("f1"), "f2": pair("f2")}},
+            "b": {"folder": "b", "flights": {name: pair(name) for name in b_flights}},
         },
     )
 
@@ -89,3 +93,11 @@ def test_bare_name_ambiguous(tmp_path):
 def test_bare_name_loads(tmp_path):
     y = two_datasets(tmp_path)
     assert load("g1", y).dataset == "b"
+
+
+@pytest.mark.parametrize("entry, field", [(None, "onboard"), ({"onboard": "log1"}, "mocap"), ({"mocap": "take1"}, "onboard")])
+def test_missing_file_names_raise(tmp_path, entry, field):
+    y = write_yaml(tmp_path / "flights.yaml", {"ds1": {"folder": "ds", "flights": {"f1": entry}}})
+    with pytest.raises(KeyError) as err:
+        load("ds1/f1", y)
+    assert "ds1/f1" in str(err.value) and field in str(err.value)
