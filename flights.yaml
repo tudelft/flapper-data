@@ -48,3 +48,15 @@ datasets:
       circle_02:             {}
     # Onboard logs without a take of their flight:
     #   trial_nomocap01
+
+  thrust_estimation:
+    folder: ../datasets/Bluejay/thrust_estimation
+    # Named after the takes; the onboard logs are thrust<NN>
+    flights:
+      hover_m0:          {onboard: thrust09}  # the rigid body origin may have been moved in Motive
+      hover_m1:          {onboard: thrust11}  # very good
+      hover_m2:          {onboard: thrust12}  # thought corrupted, but syncs well; battery nearly empty (pm.vbat < 6 V from 11 s, < 5 V from 24 s, flight ends at 28 s)
+      zsteps_m2_charged: {onboard: thrust13}
+      hover_m2_new:      {onboard: thrust14}  # good hovering, slightly wobbly
+    # Onboard logs without a take of their flight:
+    #   thrust00 to thrust08, thrust10
