@@ -26,8 +26,8 @@ def test_missing_onboard_columns(tmp_path):
 
 
 TAKEOFF = 2.0  # s
-LEVER = 0.0375  # m, from the centre between the markers to each marker
-CENTRE = np.array([0.003, -0.004])  # m, not at the rigid-body origin
+LEVER = 0.0375  # m, from the vertical axis of the rigid body to each marker
+CENTRE = np.array([0.0, 0.0])  # m, the arms turn around the rigid-body origin
 
 
 def merged_flight(delta, mount=0.04):
@@ -73,9 +73,7 @@ def test_dihedral_angles_follow_hover_window():
     angles = dihedral_angles(df, (0.5, 2.5))  # during the climb, at 0.2 rad
     climbing = df["time"] < TAKEOFF + 3
     np.testing.assert_allclose(angles.loc[climbing, "dihedral_left"], 0, atol=1e-9)
-    # The arms turn around the hover position of their centre, here 0.2 rad off the
-    # true one, which shrinks the other angles a little
-    np.testing.assert_allclose(angles["dihedral_left"], steps(df["time"]) - 0.2, atol=0.01)
+    np.testing.assert_allclose(angles["dihedral_left"], steps(df["time"]) - 0.2, atol=1e-9)
 
 
 def test_dihedral_angles_nan_where_marker_missing():
