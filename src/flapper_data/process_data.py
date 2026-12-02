@@ -283,10 +283,12 @@ def dihedral_angles(processed, hover):
     """
     Dihedral angle of each arm [rad], from the dihedral markers of a merged flight.
 
-    Seen from above (the body x-y plane), each marker turns around the point midway
-    between the two markers while hovering. Its angle is measured from the lateral axis,
-    positive with the arm forward on both sides, and is zero at its median while
-    hovering: hover = (start, end) in seconds after takeoff, the first sample with thrust.
+    Seen from above (the body x-y plane), each arm turns around the vertical axis of the
+    rigid body (the body z axis through its origin). The angle of its marker is measured
+    from the lateral axis, positive with the arm forward on both sides, and is zero at
+    its median while hovering: hover = (start, end) in seconds after takeoff, the first
+    sample with thrust. Zero dihedral is the hover position, where the pitch moment is
+    zero; the servo neutral of the firmware may sit away from it.
     Each side is measured on its own; they are not averaged.
 
     Returns the columns DIHEDRALS, NaN where the marker is not seen, or no columns when
@@ -308,12 +310,9 @@ def dihedral_angles(processed, hover):
         if not (hovering & ~np.isnan(marker).any(axis=1)).any():
             raise ValueError(f"No {name} marker while hovering, {hover[0]:g}-{hover[1]:g} s after takeoff: "
                              f"set dihedral_hover in flights.yaml")
-    centre = np.mean([np.nanmedian(marker[hovering], axis=0) for marker in xy.values()], axis=0)
-
     angles = pd.DataFrame(index=processed.index)
     for name, side in zip(DIHEDRALS, (-1, 1)):  # the left marker is on -y
-        rel = xy[name] - centre
-        angle = np.arctan2(rel[:, 0], side * rel[:, 1])
+        angle = np.arctan2(xy[name][:, 0], side * xy[name][:, 1])
         angles[name] = angle - np.nanmedian(angle[hovering])
     return angles
 
