@@ -25,6 +25,9 @@ _DIHEDRAL_MARKERS = {f"{name}:{side}": side for name in ("dihedral", "dihedrals"
 GEAR_RATIO = 2000 / 121  # motor revolutions per wing stroke
 RPM_DROPOUT = 65535  # logged by the firmware when no RPM reading is available
 
+# Seconds after takeoff when the drone hovers, for flights.yaml files that don't set it
+DIHEDRAL_HOVER = (3.0, 6.0)
+
 
 @dataclass
 class Config:
@@ -37,6 +40,7 @@ class Config:
     mocap_cutoff_hz: float
     clock_scale: float | None = None  # mocap time = clock_scale * onboard time + time_offset
     time_offset: float | None = None
+    dihedral_hover: tuple[float, float] = DIHEDRAL_HOVER  # s after takeoff, zero of the dihedral angles
 
 
 def _read_yaml(yaml_path: Path) -> dict:
@@ -120,6 +124,7 @@ def load(flight: str, yaml_path: Path = _FLIGHTS_YAML) -> Config:
         mocap_cutoff_hz=float(settings["mocap_cutoff_hz"]),
         clock_scale=settings.get("clock_scale"),
         time_offset=settings.get("time_offset"),
+        dihedral_hover=tuple(float(s) for s in settings.get("dihedral_hover", DIHEDRAL_HOVER)),
     )
 
 

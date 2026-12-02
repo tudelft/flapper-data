@@ -101,3 +101,12 @@ def test_missing_file_names_raise(tmp_path, entry, field):
     with pytest.raises(KeyError) as err:
         load("ds1/f1", y)
     assert "ds1/f1" in str(err.value) and field in str(err.value)
+
+
+def test_dihedral_hover(tmp_path):
+    y = write_yaml(
+        tmp_path / "flights.yaml",
+        {"ds1": {"folder": "ds", "flights": {"f1": pair("f1"), "f2": {"dihedral_hover": [4, 8], **pair("f2")}}}},
+    )
+    assert load("ds1/f1", y).dihedral_hover == (3.0, 6.0)
+    assert load("ds1/f2", y).dihedral_hover == (4.0, 8.0)

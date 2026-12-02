@@ -279,6 +279,45 @@ def merge(onboard, states, scale, offset):
     return pd.concat([merged, mocap.add_prefix("optitrack.")], axis=1)
 
 
+def dihedral_angles(processed, hover):
+    """
+    Dihedral angle of each arm [rad], from the dihedral markers of a merged flight.
+
+    Seen from above (the body x-y plane), each marker turns around the point midway
+    between the two markers while hovering. Its angle is measured from the lateral axis,
+    positive with the arm forward on both sides, and is zero at its median while
+    hovering: hover = (start, end) in seconds after takeoff, the first sample with thrust.
+    Each side is measured on its own; they are not averaged.
+
+    Returns the columns DIHEDRALS, NaN where the marker is not seen, or no columns when
+    the flight has no dihedral markers.
+    """
+    cols = {name: [f"optitrack.frd.{name}.{axis}" for axis in "xy"] for name in DIHEDRALS}
+    if not all(c[0] in processed for c in cols.values()):
+        return pd.DataFrame(index=processed.index)
+
+    t = processed["time"].to_numpy()
+    flying = processed["onboard.controller.cmd_thrust"].to_numpy() > 0
+    if not flying.any():
+        raise ValueError("The drone never takes off (no thrust), so it has no hover to zero the dihedral angles at")
+    takeoff = t[np.argmax(flying)]
+    hovering = (t >= takeoff + hover[0]) & (t <= takeoff + hover[1])
+
+    xy = {name: processed[c].to_numpy() for name, c in cols.items()}
+    for name, marker in xy.items():
+        if not (hovering & ~np.isnan(marker).any(axis=1)).any():
+            raise ValueError(f"No {name} marker while hovering, {hover[0]:g}-{hover[1]:g} s after takeoff: "
+                             f"set dihedral_hover in flights.yaml")
+    centre = np.mean([np.nanmedian(marker[hovering], axis=0) for marker in xy.values()], axis=0)
+
+    angles = pd.DataFrame(index=processed.index)
+    for name, side in zip(DIHEDRALS, (-1, 1)):  # the left marker is on -y
+        rel = xy[name] - centre
+        angle = np.arctan2(rel[:, 0], side * rel[:, 1])
+        angles[name] = angle - np.nanmedian(angle[hovering])
+    return angles
+
+
 def process(cfg):
     if not cfg.mocap_cutoff_hz < OUTPUT_RATE / 2:
         raise ValueError(f"mocap_cutoff_hz must be below {OUTPUT_RATE / 2} Hz")
@@ -307,6 +346,13 @@ def process(cfg):
         print("Warning: poor correlation, check the sync")
 
     processed = merge(onboard, states, scale, offset)
+    angles = dihedral_angles(processed, cfg.dihedral_hover)
+    if not angles.empty:
+        processed = processed.join(angles.add_prefix("optitrack."))
+        ranges = ", ".join(f"{name} {np.degrees(angles[name].min()):.1f} to {np.degrees(angles[name].max()):.1f} deg"
+                           for name in DIHEDRALS)
+        print(f"Dihedral angles, zero while hovering {cfg.dihedral_hover[0]:g}-{cfg.dihedral_hover[1]:g} s "
+              f"after takeoff: {ranges}")
     os.makedirs(os.path.dirname(cfg.processed_path), exist_ok=True)
     processed.to_csv(cfg.processed_path, index=False)
     print(f"Saved {len(processed)} rows ({len(processed) / OUTPUT_RATE:.1f} s) to {cfg.processed_path}")

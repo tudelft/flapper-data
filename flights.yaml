@@ -20,10 +20,14 @@
 #   clock_scale       Optional: skip the automatic sync and use
 #   time_offset         mocap time = clock_scale * onboard time + time_offset  [s]
 #                     where onboard time starts at 0 at the first onboard sample.
+#   dihedral_hover    [start, end] seconds after takeoff (the first sample with thrust)
+#                     when the drone hovers: the dihedral angles are zero at their median
+#                     there. Only used by the flights with the dihedral markers.
 
 defaults:
   rigid_body: FlapperRL
   mocap_cutoff_hz: 30
+  dihedral_hover: [3, 6]
 
 datasets:
   inplane:

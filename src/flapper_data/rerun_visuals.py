@@ -453,20 +453,27 @@ class FlapperLogger:
                     rr.log(f"/frequency/frequency_{label}", rr.Scalars(freq))
 
 
-PROCESSED_BLUEPRINT = rrb.Blueprint(
-    rrb.Horizontal(
-        _trail_view(),
-        rrb.Vertical(
-            rrb.TimeSeriesView(origin="/rates/", name="body rates FRD [rad/s]"),
-            rrb.TimeSeriesView(origin="/attitude/", name="attitude [rad]"),
-            rrb.TimeSeriesView(origin="/position/", name="position NED [m]"),
-            rrb.TimeSeriesView(origin="/flapping_frequency/", name="flapping frequency [Hz]"),
-            rrb.TimeSeriesView(origin="/velocity/", name="velocity NED [m/s]", visible=False),
-            rrb.TimeSeriesView(origin="/dihedral/", name="dihedral markers FRD [m]", visible=False),
+DIHEDRAL_ANGLES = {side: f"optitrack.dihedral_{side}" for side in ("left", "right")}
+
+
+def processed_blueprint(df: pd.DataFrame) -> rrb.Blueprint:
+    """Layout of a processed flight; the dihedral angle plot only when it has the angles."""
+    angles = [rrb.TimeSeriesView(origin="/dihedral_angle/", name="dihedral angle [deg]")] if DIHEDRAL_ANGLES["left"] in df else []
+    return rrb.Blueprint(
+        rrb.Horizontal(
+            _trail_view(),
+            rrb.Vertical(
+                rrb.TimeSeriesView(origin="/rates/", name="body rates FRD [rad/s]"),
+                rrb.TimeSeriesView(origin="/attitude/", name="attitude [rad]"),
+                rrb.TimeSeriesView(origin="/position/", name="position NED [m]"),
+                rrb.TimeSeriesView(origin="/flapping_frequency/", name="flapping frequency [Hz]"),
+                *angles,
+                rrb.TimeSeriesView(origin="/velocity/", name="velocity NED [m/s]", visible=False),
+                rrb.TimeSeriesView(origin="/dihedral/", name="dihedral markers FRD [m]", visible=False),
+            ),
         ),
-    ),
-    collapse_panels=False,
-)
+        collapse_panels=False,
+    )
 
 
 def _wing_strips(df: pd.DataFrame, side: str) -> np.ndarray | None:
@@ -526,6 +533,9 @@ def log_processed(df: pd.DataFrame) -> None:
     for side, col in RPM_COLUMNS.items():
         if col in df:
             series(f"/flapping_frequency/{side}", rpm_to_freq(df[col]))
+    for side, col in DIHEDRAL_ANGLES.items():
+        if col in df:
+            series(f"/dihedral_angle/{side}", np.degrees(df[col]))
 
     # Body pose in a NED world
     tracked = df["optitrack.ned.x"].notna()
@@ -585,8 +595,9 @@ if __name__ == "__main__":
     rr.init("Rerun_Flapper", spawn=True)
 
     if args.processed:
-        rr.send_blueprint(PROCESSED_BLUEPRINT)
-        log_processed(pd.read_csv(cfg.processed_path))
+        df = pd.read_csv(cfg.processed_path)
+        rr.send_blueprint(processed_blueprint(df))
+        log_processed(df)
     else:
         df, fps = read_mocap_markers(cfg.mocap_path, cfg.rigid_body)
         rr.send_blueprint(FlapperLogger.BLUEPRINT)
