@@ -60,3 +60,24 @@ datasets:
       hover_m2_new:      {onboard: thrust14, mocap: hover_m2_new}       # good hovering, slightly wobbly
     # Onboard logs without a take of their flight:
     #   thrust00 to thrust08, thrust10
+
+  inplane_extra:
+    folder: ../datasets/Bluejay/inplane_extra
+    flights:
+      longitudinal_slow01:   {onboard: longitudinal_slow01,    mocap: longitudinal_slow01}
+      longitudinal_slow02:   {onboard: longitudinal_slow02,    mocap: longitudinal_slow02}
+      lateral_slow01:        {onboard: lateral_slow01,         mocap: lateral_slow01}
+      lateral_slow02:        {onboard: lateral_slow02,         mocap: lateral_slow02}
+
+  doublets:
+    folder: ../datasets/Bluejay/doublets
+    flights:
+      roll_doublet01:    {onboard: doublet01,    mocap: roll_doublet_00}
+      roll_doublet02:    {onboard: doublet02,    mocap: roll_doublet_01}
+      pitch_doublet01:   {onboard: doublet03,    mocap: pitch_doublet00}
+      pitch_doublet02:   {onboard: doublet04,    mocap: pitch_doublet01}
+      yaw_doublet01:     {onboard: doublet05,    mocap: yaw_doublet_00}
+      yaw_doublet02:     {onboard: doublet06,    mocap: yaw_doublet_01}
+
+  
+  
