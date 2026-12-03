@@ -21,6 +21,18 @@ WING_SPAN = 0.20  # root to tip [m]
 WING_CHORD = 0.09  # [m]
 WING_ROOT = np.array([0.0, 0.04, -0.09])  # FRD, right side; used without dihedral markers
 
+# Skeleton of the drone in the body FRD frame, as illustrative as the wings: the fuselage,
+# the bar between the wing roots and the four legs
+FUSELAGE_BOTTOM = np.array([0.0, 0.0, 0.04])
+FOOT = np.array([0.05, 0.05, 0.085])  # the rigid-body origin is 8.5 cm above the floor on the ground
+SKELETON = [
+    [WING_ROOT * [1, 0, 1], FUSELAGE_BOTTOM],
+    [WING_ROOT * [1, -1, 1], WING_ROOT],
+    *([FUSELAGE_BOTTOM, FOOT * [x, y, 1]] for x in (1, -1) for y in (1, -1)),
+]
+SKELETON_COLOR = [200, 200, 200]
+MIS_SOLVED_COLOR = [255, 0, 255]
+
 
 def _trail_view(**kwargs):
     """A 3D view of /flapper/ where /flapper/trail only shows its last TRAIL_SECONDS."""
@@ -455,6 +467,45 @@ class FlapperLogger:
 
 DIHEDRAL_ANGLES = {side: f"optitrack.dihedral_{side}" for side in ("left", "right")}
 
+# The mocap sometimes mis-solves the rigid body for a few frames, typically half a turn
+# off, and streams that pose to the drone. A streamed attitude further than
+# LOCSRV_JUMP_ANGLE from the last good one, turned by the gyro since, is one of those.
+# After LOCSRV_MAX_DROPOUT without a good pose the stream is trusted again.
+LOCSRV_JUMP_ANGLE = np.radians(60)
+LOCSRV_MAX_DROPOUT = 0.5  # s
+LOCSRV_COLUMNS = [
+    "timestamp",
+    *(f"gyro.{axis}" for axis in "xyz"),
+    *(f"locSrv.{name}" for name in ("x", "y", "z", "qx", "qy", "qz", "qw")),
+]
+
+
+def locsrv_pose(log: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pose streamed to the drone (the locSrv.* columns of an onboard log) in NED.
+
+    Returns the position, the quaternion (x, y, z, w) of the FRD body frame, and the mask
+    of the samples whose pose is good: False for the rigid-body mis-solves.
+    """
+    # The log is x forward, y left, z up, for the world and the body: half a turn around x
+    # from NED and FRD
+    pos = log[["locSrv.x", "locSrv.y", "locSrv.z"]].to_numpy() * [1, -1, -1]
+    quat = log[["locSrv.qx", "locSrv.qy", "locSrv.qz", "locSrv.qw"]].to_numpy() * [1, -1, -1, 1]
+    rot = R.from_quat(quat)
+
+    t = log["timestamp"].to_numpy() / 1000
+    gyro = np.radians(log[["gyro.x", "gyro.y", "gyro.z"]].to_numpy()) * [1, -1, -1]
+    turn = R.from_rotvec(gyro[1:] * np.diff(t)[:, np.newaxis])  # between consecutive samples
+
+    good = np.ones(len(log), dtype=bool)
+    expected, last_good = rot[0], t[0]
+    for k in range(1, len(log)):
+        expected = expected * turn[k - 1]
+        if (expected.inv() * rot[k]).magnitude() < LOCSRV_JUMP_ANGLE or t[k] - last_good > LOCSRV_MAX_DROPOUT:
+            expected, last_good = rot[k], t[k]
+        else:
+            good[k] = False
+    return pos, quat, good
+
 
 def processed_blueprint(df: pd.DataFrame) -> rrb.Blueprint:
     """Layout of a processed flight; the dihedral angle plot only when it has the angles."""
@@ -537,10 +588,18 @@ def log_processed(df: pd.DataFrame) -> None:
         if col in df:
             series(f"/dihedral_angle/{side}", np.degrees(df[col]))
 
-    # Body pose in a NED world
-    tracked = df["optitrack.ned.x"].notna()
+    tracked = df["optitrack.ned.x"].notna().to_numpy()
     pos = df.loc[tracked, ["optitrack.ned.x", "optitrack.ned.y", "optitrack.ned.z"]].to_numpy()
     quat = df.loc[tracked, ["optitrack.ned.qx", "optitrack.ned.qy", "optitrack.ned.qz", "optitrack.ned.qw"]].to_numpy()
+    _log_flapper(df, tracked, pos, quat)
+
+
+def _log_flapper(df: pd.DataFrame, tracked: np.ndarray, pos: np.ndarray, quat: np.ndarray) -> None:
+    """Log the drone in a NED world: its trajectory and trail, and the body with its wings.
+
+    pos and quat (x, y, z, w) are the pose of the FRD body frame at the tracked rows of df.
+    """
+    t = df.loc[tracked, "time"].to_numpy()
 
     rr.log("/flapper", rr.ViewCoordinates.FRD, static=True)
     rr.log("/flapper/trajectory", rr.LineStrips3D([pos], radii=0.002, colors=[128, 128, 128]), static=True)
@@ -549,14 +608,14 @@ def log_processed(df: pd.DataFrame) -> None:
         rr.Arrows3D(vectors=np.eye(3) * 0.2, colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]], radii=0.005),
         static=True,
     )
+    rr.log("/flapper/body/skeleton", rr.LineStrips3D(SKELETON, radii=0.004, colors=SKELETON_COLOR), static=True)
     rr.send_columns(
         "/flapper/body",
-        indexes=[rr.TimeColumn("time", duration=df.loc[tracked, "time"])],
+        indexes=[rr.TimeColumn("time", duration=t)],
         columns=rr.Transform3D.columns(translation=pos, quaternion=quat),
     )
 
     # Trail: one segment per sample, of which the blueprint shows the last TRAIL_SECONDS
-    t = df.loc[tracked, "time"].to_numpy()
     joined = np.diff(t) < 0.05  # no segment across a tracking gap
     rr.log("/flapper/trail", rr.LineStrips3D.from_fields(radii=0.004, colors=TRAIL_COLOR), static=True)
     rr.send_columns(
@@ -566,6 +625,7 @@ def log_processed(df: pd.DataFrame) -> None:
     )
 
     # Wings, in the body frame
+    time = rr.TimeColumn("time", duration=df["time"])
     for side, color in (("left", [0, 0, 255]), ("right", [255, 0, 0])):
         strips = _wing_strips(df, side)
         if strips is None:
@@ -579,22 +639,72 @@ def log_processed(df: pd.DataFrame) -> None:
         )
 
 
+def log_onboard(log: pd.DataFrame) -> None:
+    """Log an onboard log: the pose streamed to the drone (locSrv) in 3D, and its time series."""
+    missing = [col for col in LOCSRV_COLUMNS if col not in log]
+    if missing:
+        raise ValueError(f"The onboard log is missing the columns {', '.join(missing)}")
+
+    # Named as in a processed flight, for the wings
+    df = log.add_prefix("onboard.")
+    df.insert(0, "time", (log["timestamp"] - log["timestamp"].iloc[0]) / 1000)
+
+    pos, quat, good = locsrv_pose(log)
+    print(f"locSrv: {(~good).sum()} of {len(log)} poses are mis-solved ({(~good).mean():.1%}) and not used")
+
+    def series(path, values, rows=slice(None)):
+        time = rr.TimeColumn("time", duration=df["time"][rows])
+        rr.send_columns(path, indexes=[time], columns=rr.Scalars.columns(scalars=values))
+
+    # The gyro is in x forward, y left, z up
+    gyro = np.radians(log[["gyro.x", "gyro.y", "gyro.z"]].to_numpy()) * [1, -1, -1]
+    yaw, pitch, roll = R.from_quat(quat[good]).as_euler("ZYX").T
+
+    for i, axis in enumerate(("p", "q", "r")):
+        series(f"/rates/{axis}", gyro[:, i])
+    for name, angle in (("roll", roll), ("pitch", pitch), ("yaw", yaw)):
+        series(f"/attitude/{name}", angle, good)
+    for i, axis in enumerate(("x", "y", "z")):
+        series(f"/position/{axis}", pos[good, i], good)
+    for side, col in RPM_COLUMNS.items():
+        if col in df:
+            series(f"/flapping_frequency/{side}", rpm_to_freq(df[col]))
+
+    _log_flapper(df, good, pos[good], quat[good])
+    if not good.all():
+        rr.log("/flapper/mis_solved", rr.Points3D(pos[~good], radii=0.006, colors=MIS_SOLVED_COLOR), static=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rerun visuals for flapper flight data")
-    parser.add_argument("flight", help="Flight from flights.yaml: dataset/flight, or the flight name if unique")
     parser.add_argument(
+        "flight",
+        help="Flight from flights.yaml: dataset/flight, or the flight name if unique. With --onboard, the path of an onboard log csv",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--processed",
         action="store_true",
         default=False,
         help="Use processed data instead of raw data",
     )
+    source.add_argument(
+        "--onboard",
+        action="store_true",
+        default=False,
+        help="Replay the pose streamed to the drone (locSrv) of an onboard log csv, which needs no mocap take",
+    )
     args = parser.parse_args()
 
-    cfg = load(args.flight)
+    cfg = None if args.onboard else load(args.flight)
 
     rr.init("Rerun_Flapper", spawn=True)
 
-    if args.processed:
+    if args.onboard:
+        df = pd.read_csv(args.flight)
+        rr.send_blueprint(processed_blueprint(df))
+        log_onboard(df)
+    elif args.processed:
         df = pd.read_csv(cfg.processed_path)
         rr.send_blueprint(processed_blueprint(df))
         log_processed(df)
