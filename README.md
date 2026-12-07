@@ -7,12 +7,11 @@ Collection of scripts to process data captured with a Flapper Drone: the onboard
 uv sync                                                    # create the environment
 uv run src/flapper_data/data_loader.py                     # list the datasets and flights in flights.yaml
 uv run src/flapper_data/process_data.py inplane/lateral_slow01  # process one flight
-uv run src/flapper_data/process_data.py inplane                 # process every flight of a dataset (no argument: all datasets)
+uv run src/flapper_data/process_data.py inplane                 # process every flight of a dataset (no argument: all datasets not archived)
 uv run src/flapper_data/rerun_visuals.py inplane/lateral_slow01 # replay the mocap of a flight in the Rerun viewer
 uv run src/flapper_data/rerun_visuals.py inplane/lateral_slow01 --processed  # replay the processed flight instead
-uv run src/flapper_data/rerun_visuals.py ../datasets/Bluejay/reinforcement_learning/onboard/rl16.csv --onboard  # replay an onboard log on its own, from the pose streamed to the drone
-uv run src/flapper_data/utils/write_to_csv.py ../datasets/Bluejay/inplane/onboard/bin --outdir ../datasets/Bluejay/inplane/onboard  # decode the uSD-card logs in a directory to csv
-uv run src/flapper_data/utils/plot_onboard.py ../datasets/Bluejay/inplane/onboard/circle_01.csv  # plot the signals of onboard log csvs
+uv run src/flapper_data/utils/write_to_csv.py ../datasets/Bluejay/thrust_estimation/onboard/bin --outdir ../datasets/Bluejay/thrust_estimation/onboard  # decode the uSD-card logs in a directory to csv
+uv run src/flapper_data/utils/onboard_rerun.py ../datasets/Bluejay/archive/paper_inplane/inplane07.csv  # show every signal of onboard log csvs in Rerun, with the pose streamed to the drone in 3D
 uv run src/flapper_data/utils/plot_rl.py <log>.csv                            # plot RL-controller flight logs
 ```
 
@@ -20,7 +19,7 @@ A flight is named `dataset/flight`; the bare flight name also works when no othe
 
 ## Data layout
 
-The data lives outside the repository, one folder per dataset (a measurement campaign), e.g. `../datasets/Bluejay/inplane`:
+The data lives outside the repository, one folder per dataset (a measurement campaign), e.g. `../datasets/Bluejay/thrust_estimation`:
 
 ```
 <dataset folder>/
@@ -37,11 +36,14 @@ The data lives outside the repository, one folder per dataset (a measurement cam
 ```yaml
 datasets:
   inplane:
-    folder: ../datasets/Bluejay/inplane
+    folder: ../datasets/Bluejay/archive/inplane
+    archived: true
     flights:
       lateral_slow01:      {onboard: lateral_slow01,      mocap: lateral_slow01}  # onboard/lateral_slow01.csv + mocap/lateral_slow01.csv
       longitudinal_slow01: {onboard: longitudinal_slow01, mocap: longitudinal_slow01_dihedral}
 ```
+
+`../datasets/Bluejay` holds the current datasets (`thrust_estimation`, `reinforcement_learning`, and the new flights flown with low-level setpoints only). The datasets they supersede are kept in `../datasets/Bluejay/archive` (`inplane`, `inplane_extra`, `doublets`, `paper_inplane`, `BLHeli_comparison`); in `flights.yaml` they are marked `archived: true`, so `process_data.py` without arguments skips them, but they are processed when named. The reinforcement learning flights have no mocap take and are not in `flights.yaml`: view them with `onboard_rerun.py` or `plot_rl.py`.
 
 - **onboard/\<log\>.csv**: Crazyflie log at a nominal 200 Hz. It must contain `timestamp` (ms), `gyro.x/y/z` (deg/s) and `controller.cmd_thrust`; `process_data` stops with the names of any that are missing. All columns are carried through to the output unchanged, so datasets can log different variables; the `inplane` logs also hold the controller attitude, the accelerometer, the attitude streamed to the drone (`locSrv.qx/qy/qz/qw`), the motor commands and the RPM of the two flapping motors.
 - **mocap/\<take\>.csv**: Motive CSV export at 240 Hz (tested with format version 1.23, Y up), with the rotation as Euler angles or as a quaternion. The pose of the drone's rigid body (`FlapperRL` by default) is used and, in the takes that have them, the two labeled markers on the dihedral arms (`dihedral:left`/`dihedral:right`). The `<take>_dihedral.csv` files are a second export of `<take>.csv` with those markers added.
@@ -52,10 +54,10 @@ datasets:
 |---|---|
 | `flights.yaml` | Groups the flights by dataset folder and pairs each onboard log with the mocap take of the same flight, plus the processing settings (rigid body name, mocap low-pass, hover window of the dihedral angles), overridable per dataset and per flight. |
 | `src/flapper_data/process_data.py` | Main pipeline, described below. |
-| `src/flapper_data/rerun_visuals.py` | Replays a flight in the [Rerun](https://rerun.io) viewer. From the raw mocap: body markers, body axes and position, the dihedral markers when the take has them, plus the wing markers, dihedral angle and flapping frequency when the wing rigid bodies were recorded (`FlapperLeftWing`/`FlapperRightWing`, oldest recordings only). With `--processed`: body pose (the body axes and a skeleton of the drone) and trajectory, onboard gyro vs OptiTrack body rates, attitude, position, velocity, the dihedral markers and, when the flight has them, the dihedral angles, and the flapping frequency of each wing pair (from the logged motor RPM, which also drives the wing animation). With `--onboard`, given the path of an onboard log csv instead of a flight, no mocap take is needed: the same view from the pose streamed to the drone (`locSrv.x/y/z` and `locSrv.qx/qy/qz/qw`) turned to NED, with the gyro, attitude, position and flapping frequency. The mocap sometimes mis-solves the rigid body for a few frames and streams that pose (typically half a turn off): a pose whose attitude is more than 60° from the last good one, turned by the gyro since, is not used, and is drawn as a magenta point. |
+| `src/flapper_data/rerun_visuals.py` | Replays a flight in the [Rerun](https://rerun.io) viewer. From the raw mocap: body markers, body axes and position, the dihedral markers when the take has them, plus the wing markers, dihedral angle and flapping frequency when the wing rigid bodies were recorded (`FlapperLeftWing`/`FlapperRightWing`, oldest recordings only). With `--processed`: body pose (the body axes and a skeleton of the drone) and trajectory, onboard gyro vs OptiTrack body rates, attitude, position, velocity, the dihedral markers and, when the flight has them, the dihedral angles, and the flapping frequency of each wing pair (from the logged motor RPM, which also drives the wing animation). |
 | `src/flapper_data/data_loader.py` | Reads `flights.yaml`, and the rigid-body pose and markers from the Motive export. Run it to list the flights. |
 | `src/flapper_data/utils/write_to_csv.py` | Decodes every Crazyflie uSD-card binary log in a directory (recognised by the format's magic byte) to `<log>.csv`, using `cfusdlog.py`. Existing csvs are skipped. |
-| `src/flapper_data/utils/plot_onboard.py` | Plots all signals of onboard log csvs, with the motor RPM converted to flapping frequency. |
+| `src/flapper_data/utils/onboard_rerun.py` | Shows onboard log csvs in the [Rerun](https://rerun.io) viewer, one recording per file, with no mocap take needed: every signal of the log, and the drone in 3D from the pose streamed to it (`locSrv.x/y/z` and `locSrv.qx/qy/qz/qw`), turned to NED and FRD with the angles in degrees. The attitude has the locSrv attitude and the setpoint (`controller.roll/pitch/yaw`), the position the locSrv position, the setpoint (`ctrltarget.x/y/z`, also drawn in 3D while the thrust command is on) and the height estimate (`stateEstimate.z`); then the gyro, the flapping frequency of each wing pair (from the motor RPM), the thrust command, the motor outputs, the accelerometer (low-passed at 10 Hz), the battery voltage, the rate setpoints (`controller.*Rate`) and the attitude commands (`controller.cmd_roll/pitch/yaw`), the last two as logged. The time series are in tabs next to the 3D view (attitude, position, controller, actuators, sensors). Older logs show the signals they have; without the locSrv position there is no 3D view. The mocap sometimes mis-solves the rigid body for a few frames and streams that pose (typically half a turn off): a pose whose attitude is more than 60° from the last good one, turned by the gyro since, is not used, and is drawn as a magenta point. |
 | `src/flapper_data/utils/plot_rl.py` | Plots RL-controller flight log csvs (logs with the `stateEstimate.*` columns, not the ones in `flights.yaml`) in the `flapper_rl` sim frame, with the fig8 gate crossings and the window where the NN is in control. |
 
 ## Processing

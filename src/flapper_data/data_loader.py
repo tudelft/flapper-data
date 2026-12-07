@@ -60,9 +60,14 @@ def _folder(yaml_path: Path, dataset: str, block: dict) -> Path:
     return (yaml_path.parent / Path(block["folder"]).expanduser()).resolve()
 
 
-def flights(yaml_path: Path = _FLIGHTS_YAML) -> list[str]:
-    """All flights in flights.yaml, as dataset/flight."""
-    return [f"{name}/{flight}" for name, block in _datasets(_read_yaml(yaml_path)).items() for flight in block["flights"]]
+def flights(yaml_path: Path = _FLIGHTS_YAML, archived: bool = True) -> list[str]:
+    """The flights in flights.yaml, as dataset/flight; without the archived datasets if archived is False."""
+    return [
+        f"{name}/{flight}"
+        for name, block in _datasets(_read_yaml(yaml_path)).items()
+        if archived or not block.get("archived", False)
+        for flight in block["flights"]
+    ]
 
 
 def _match(name: str, all_flights: list[str], datasets: dict) -> list[str]:
@@ -84,11 +89,12 @@ def resolve(names: list[str], yaml_path: Path = _FLIGHTS_YAML) -> list[str]:
     Expand command-line names to dataset/flight, in order and without repeats.
 
     A name is a dataset (all its flights), dataset/flight, or a flight name that is
-    unique across the datasets. No names means all the flights.
+    unique across the datasets. No names means all the flights of the datasets that are
+    not archived; archived ones are only used when named.
     """
-    all_flights = flights(yaml_path)
     if not names:
-        return all_flights
+        return flights(yaml_path, archived=False)
+    all_flights = flights(yaml_path)
     datasets = _datasets(_read_yaml(yaml_path))
     resolved = []
     for name in names:
@@ -108,7 +114,7 @@ def load(flight: str, yaml_path: Path = _FLIGHTS_YAML) -> Config:
         raise KeyError(f"Flight '{flight}' is not listed in {yaml_path}")
     dataset, flight = matches[0].split("/", 1)
     block = datasets[dataset]
-    dataset_settings = {k: v for k, v in block.items() if k not in ("folder", "flights")}
+    dataset_settings = {k: v for k, v in block.items() if k not in ("folder", "flights", "archived")}
     settings = {**(data.get("defaults") or {}), **dataset_settings, **(block["flights"][flight] or {})}
     missing = [field for field in ("onboard", "mocap") if field not in settings]
     if missing:
@@ -240,4 +246,4 @@ def rpm_to_freq(rpm) -> np.ndarray:
 
 if __name__ == "__main__":
     for name, block in _datasets(_read_yaml(_FLIGHTS_YAML)).items():
-        print(f"{name} ({_folder(_FLIGHTS_YAML, name, block)}):", *block["flights"])
+        print(f"{name}{' [archived]' if block.get('archived') else ''} ({_folder(_FLIGHTS_YAML, name, block)}):", *block["flights"])

@@ -10,6 +10,10 @@
 # Every flight names both files, `onboard` and `mocap`. Several flights can use the
 # same take.
 #
+# A dataset with `archived: true` is superseded by newer flights but kept: its folder is
+# under ../datasets/Bluejay/archive, and it is left out when no flights are named (e.g.
+# process_data.py without arguments). Name it, or one of its flights, to use it.
+#
 # Settings under `defaults` apply to every flight; a dataset can override them for its
 # flights (next to `folder`), and a flight can override any of them.
 #
@@ -31,7 +35,8 @@ defaults:
 
 datasets:
   inplane:
-    folder: ../datasets/Bluejay/inplane
+    folder: ../datasets/Bluejay/archive/inplane
+    archived: true
     # The *_dihedral takes are a second export of the same take, with the two dihedral
     # markers labeled on top of the same rigid body data.
     flights:
@@ -66,7 +71,8 @@ datasets:
     #   thrust00 to thrust08, thrust10
 
   inplane_extra:
-    folder: ../datasets/Bluejay/inplane_extra
+    folder: ../datasets/Bluejay/archive/inplane_extra
+    archived: true
     flights:
       longitudinal_slow01:   {onboard: longitudinal_slow01,    mocap: longitudinal_slow01}
       longitudinal_slow02:   {onboard: longitudinal_slow02,    mocap: longitudinal_slow02}
@@ -74,7 +80,8 @@ datasets:
       lateral_slow02:        {onboard: lateral_slow02,         mocap: lateral_slow02}
 
   doublets:
-    folder: ../datasets/Bluejay/doublets
+    folder: ../datasets/Bluejay/archive/doublets
+    archived: true
     flights:
       roll_doublet01:    {onboard: doublet01,    mocap: roll_doublet_00}
       roll_doublet02:    {onboard: doublet02,    mocap: roll_doublet_01}

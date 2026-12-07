@@ -77,6 +77,22 @@ def test_resolve(tmp_path):
         resolve(["a/g1"], y)
 
 
+def test_archived_datasets_only_when_named(tmp_path):
+    y = write_yaml(
+        tmp_path / "flights.yaml",
+        {
+            "old": {"folder": "old", "archived": True, "flights": {"f1": pair("f1")}},
+            "new": {"folder": "new", "flights": {"g1": pair("g1")}},
+        },
+    )
+    assert flights(y) == ["new/g1", "old/f1"]
+    assert flights(y, archived=False) == ["new/g1"]
+    assert resolve([], y) == ["new/g1"]
+    assert resolve(["old"], y) == ["old/f1"]
+    assert resolve(["f1"], y) == ["old/f1"]
+    assert load("f1", y).onboard_path.endswith("old/onboard/f1.csv")
+
+
 def test_resolve_dedupes(tmp_path):
     y = two_datasets(tmp_path)
     assert resolve(["a", "a/f1"], y) == ["a/f1", "a/f2"]
