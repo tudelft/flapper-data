@@ -3,7 +3,7 @@ import pandas as pd
 import rerun as rr
 from scipy.spatial.transform import Rotation as R
 
-from flapper_data.utils.onboard_rerun import locsrv_pose, log_onboard
+from flapper_data.utils.onboard_rerun import locsrv_pose, locsrv_velocity, log_onboard
 
 RATE = 200  # Hz
 HALF_TURN = R.from_euler("x", 180, degrees=True)
@@ -44,6 +44,7 @@ def full_onboard_log(rot, **kwargs):
         log[f"motor.m{i}"] = 30000
     log["pm.vbat"] = 8.0
     log["stateEstimate.z"] = 1.0
+    log["stateEstimate.vz"] = 0.0
     log[["ctrltarget.x", "ctrltarget.y", "ctrltarget.z"]] = [0.0, 0.0, 1.5]
     return log
 
@@ -88,6 +89,18 @@ def test_locsrv_pose_recovers_from_a_flipped_first_sample():
     assert good[RATE:].all()  # within a second
 
 
+def test_locsrv_velocity_is_in_ned():
+    # Flying forward, left and up, with mis-solved poses on the way
+    log = onboard_log(yawing(15), flipped=[100, 250, 251])
+    t = np.arange(len(log)) / RATE
+    log[["locSrv.x", "locSrv.y", "locSrv.z"]] += t[:, np.newaxis] * [0.5, 0.3, 0.2]
+    pos, _, good = locsrv_pose(log)
+    vel = locsrv_velocity(t, pos, good)
+
+    inner = slice(20, -20)  # without the edge effects of the low-pass
+    np.testing.assert_allclose(vel[inner], [[0.5, -0.3, -0.2]] * len(vel[inner]), atol=0.01)
+
+
 def logged_entities(tmp_path, log, flight):
     """Entity paths of the recording that log(flight) makes."""
     path = tmp_path / "flight.rrd"
@@ -124,6 +137,10 @@ def test_log_onboard_logs_every_signal(tmp_path):
         "/attitude/yaw/setpoint",
         "/position/x/setpoint",
         "/position/z/estimate",
+        "/velocity/x/locSrv",
+        "/velocity/z/locSrv",
+        "/velocity/magnitude/locSrv",
+        "/velocity/z/estimate",
         "/thrust/cmd_thrust",
         "/attitude_command/roll",
         "/motors/m1",
@@ -142,7 +159,7 @@ def test_log_onboard_layout_has_only_the_logged_signals():
 
     assert shown == {
         "attitude": ["attitude NED [deg]", "body rates FRD [deg/s]"],
-        "position": ["position NED [m]"],
+        "position": ["position NED [m]", "velocity NED [m/s]"],
         "actuators": ["flapping frequency [Hz]"],
     }
 

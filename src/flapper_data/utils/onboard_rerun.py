@@ -70,6 +70,7 @@ def locsrv_pose(log: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 ACC_CUTOFF = 10.0  # Hz, low-pass of the accelerometer, which the flapping shakes by several g
+VEL_CUTOFF = 10.0  # Hz, low-pass of the streamed position, before differentiating it
 TARGET_COLOR = [0, 200, 255]
 
 # Time series of an onboard log in tabs: (tab, ((entity root, view name), ...))
@@ -79,7 +80,10 @@ ONBOARD_TABS = (
         ("rates", "body rates FRD [deg/s]"),
         ("rate_setpoint", "rate setpoint, as logged [deg/s]"),
     )),
-    ("position", (("position", "position NED [m]"),)),
+    ("position", (
+        ("position", "position NED [m]"),
+        ("velocity", "velocity NED [m/s]"),
+    )),
     ("controller", (
         ("thrust", "thrust command"),
         ("attitude_command", "attitude commands, as logged"),
@@ -100,15 +104,26 @@ def _lowpass(values: np.ndarray, cutoff: float, fs: float) -> np.ndarray:
     return filtfilt(*butter(4, cutoff, fs=fs), values, axis=0)
 
 
+def locsrv_velocity(t: np.ndarray, pos: np.ndarray, good: np.ndarray) -> np.ndarray:
+    """Velocity of the pose streamed to the drone, from its positions pos at the times t [s].
+
+    The position is interpolated over the samples that are not good, low-passed at
+    VEL_CUTOFF, and differentiated.
+    """
+    pos = np.column_stack([np.interp(t, t[good], p[good]) for p in pos.T])
+    return np.gradient(_lowpass(pos, VEL_CUTOFF, 1 / np.median(np.diff(t))), t, axis=0)
+
+
 def log_onboard(log: pd.DataFrame) -> rrb.Blueprint:
     """Log every signal of an onboard log, and the pose streamed to the drone (locSrv) in 3D.
 
     Returns the layout, with a view for each group of signals the log has: older logging
     configurations have fewer of them, and the 3D view needs the locSrv position and
     quaternion. Signals are turned to NED and FRD, with the angles in degrees, except the
-    rate setpoints and the attitude commands (controller.cmd_*), which stay as logged. Each attitude, position and height has the
-    locSrv value, the setpoint (controller.*, ctrltarget.*) and the onboard estimate
-    (stateEstimate.z) overlaid.
+    rate setpoints and the attitude commands (controller.cmd_*), which stay as logged.
+    Each attitude, position and velocity has the locSrv value, the setpoint
+    (controller.*, ctrltarget.*) and the onboard estimate (stateEstimate.*) overlaid,
+    where the log has them. The locSrv velocity is the derivative of its position.
     """
     df = log.add_prefix("onboard.")  # named as in a processed flight, for the wings
     df.insert(0, "time", (log["timestamp"] - log["timestamp"].iloc[0]) / 1000)
@@ -139,6 +154,10 @@ def log_onboard(log: pd.DataFrame) -> rrb.Blueprint:
         pos = log[LOCSRV_POSITION].to_numpy() * FLU_TO_NED
         for i, axis in enumerate("xyz"):
             series(f"/position/{axis}/locSrv", pos[good, i], good)
+        vel = locsrv_velocity(df["time"].to_numpy(), pos, good)
+        for i, axis in enumerate("xyz"):
+            series(f"/velocity/{axis}/locSrv", vel[good, i], good)
+        series("/velocity/magnitude/locSrv", np.linalg.norm(vel[good], axis=1), good)
     target_columns = [f"ctrltarget.{axis}" for axis in "xyz"]
     if has(*target_columns):
         target = log[target_columns].to_numpy() * FLU_TO_NED
@@ -146,6 +165,9 @@ def log_onboard(log: pd.DataFrame) -> rrb.Blueprint:
             series(f"/position/{axis}/setpoint", target[:, i])
     if has("stateEstimate.z"):
         series("/position/z/estimate", -log["stateEstimate.z"].to_numpy())
+    for i, axis in enumerate("xyz"):
+        if has(f"stateEstimate.v{axis}"):
+            series(f"/velocity/{axis}/estimate", FLU_TO_NED[i] * log[f"stateEstimate.v{axis}"].to_numpy())
 
     gyro_columns = [f"gyro.{axis}" for axis in "xyz"]
     if has(*gyro_columns):
