@@ -1,5 +1,6 @@
 import argparse
 import os
+import re
 import warnings
 
 import numpy as np
@@ -24,6 +25,12 @@ JUMP_DISTANCE = 0.05  # m, distance to the median position in the window
 # Dihedral marker positions further than this from their median position in the body
 # frame are mislabeled markers, and are dropped
 DIHEDRAL_RANGE = 0.03  # m
+
+# Both dihedral arms turn around one hinge, HINGE_FORWARD ahead of the top marker and
+# midway between the dihedral markers, and sweep in the body x-y plane
+HINGE_FORWARD = 0.010  # m
+TOP_CENTRED = 0.002  # m, see top_marker
+AIRBORNE = 0.3  # m, above the lowest position of the take
 
 # Search range of the clock scale of the sync, around the initial guess
 SCALE_RANGE = 0.005  # relative
@@ -279,12 +286,63 @@ def merge(onboard, states, scale, offset):
     return pd.concat([merged, mocap.add_prefix("optitrack.")], axis=1)
 
 
-def dihedral_angles(processed, hover):
+def top_marker(mocap: pd.DataFrame) -> np.ndarray:
+    """Position of the top marker, on the spine, in the body FRD frame [m].
+
+    OptiTrack sometimes detects this marker several mm to the side, in many separate frames,
+    and the rigid body may have been defined with it there. So this is the median of its
+    measured position over the airborne frames where it is within TOP_CENTRED of the plane midway
+    between the dihedral markers, where the spine is.
+
+    mocap is the raw take, as returned by data_loader.read_mocap_markers.
+    """
+    def points(name):
+        return mocap[[f"{name}{axis}" for axis in "xyz"]].to_numpy()
+
+    # The highest marker of the rigid body; the Motive y axis of the body points up
+    tracked = mocap["fbqx"].notna().to_numpy()
+    rot = R.from_quat(mocap.loc[tracked, ["fbqx", "fbqy", "fbqz", "fbqw"]].to_numpy()).inv()
+    origin = points("fb")[tracked]
+    numbers = [m[1] for c in mocap.columns if (m := re.match(r"^fb(\d+)x$", c))]
+    top = max(numbers, key=lambda n: np.nanmedian(rot.apply(points(f"fb{n}")[tracked] - origin)[:, 1]))
+
+    marker, left, right = points(f"fbm{top}")[tracked], points("dl")[tracked], points("dr")[tracked]
+    across = right - left
+    offset = np.einsum("ij,ij->i", marker - (left + right) / 2, across) / np.linalg.norm(across, axis=1)
+    airborne = origin[:, 1] > np.percentile(origin[:, 1], 1) + AIRBORNE
+    centred = airborne & (np.abs(offset) < TOP_CENTRED)
+    if not centred.any():
+        raise ValueError("The top marker is never midway between the dihedral markers, so the spine can't be located")
+    print(f"Top marker centred between the dihedral markers in {centred.sum() / (airborne & np.isfinite(offset)).sum():.0%} of the airborne frames")
+    # The Motive body axes map to FRD like its world axes map to NED
+    return MOTIVE_TO_NED @ np.median(rot.apply(marker - origin)[centred], axis=0)
+
+
+def hovering(df: pd.DataFrame, hover: tuple[float, float]) -> np.ndarray:
+    """Mask of the hover window, hover = (start, end) in seconds after takeoff."""
+    t = df["time"].to_numpy()
+    takeoff = t[np.argmax(df["onboard.controller.cmd_thrust"].to_numpy() > 0)]
+    return (t >= takeoff + hover[0]) & (t <= takeoff + hover[1])
+
+
+def hinge_position(df: pd.DataFrame, top: np.ndarray, hover: tuple[float, float]) -> np.ndarray:
+    """Hinge of the dihedral arms in the body FRD frame [m], at the height of their markers.
+
+    HINGE_FORWARD ahead of the top marker, and midway between the dihedral markers in hover.
+    """
+    left, right = (
+        df.loc[hovering(df, hover), [f"optitrack.frd.dihedral_{side}.{axis}" for axis in "yz"]].median().to_numpy()
+        for side in ("left", "right")
+    )
+    return np.array([top[0] + HINGE_FORWARD, *(left + right) / 2])
+
+
+def dihedral_angles(processed, hover, top):
     """
     Dihedral angle of each arm [rad], from the dihedral markers of a merged flight.
 
-    Seen from above (the body x-y plane), each arm turns around the vertical axis of the
-    rigid body (the body z axis through its origin). The angle of its marker is measured
+    Seen from above (the body x-y plane), both arms turn around the hinge of the mechanism,
+    see hinge_position; top is the top_marker of the take. The angle of its marker is measured
     from the lateral axis, positive with the arm forward on both sides, and is zero at
     its median while hovering: hover = (start, end) in seconds after takeoff, the first
     sample with thrust. Zero dihedral is the hover position, where the pitch moment is
@@ -298,22 +356,20 @@ def dihedral_angles(processed, hover):
     if not all(c[0] in processed for c in cols.values()):
         return pd.DataFrame(index=processed.index)
 
-    t = processed["time"].to_numpy()
-    flying = processed["onboard.controller.cmd_thrust"].to_numpy() > 0
-    if not flying.any():
+    if not (processed["onboard.controller.cmd_thrust"] > 0).any():
         raise ValueError("The drone never takes off (no thrust), so it has no hover to zero the dihedral angles at")
-    takeoff = t[np.argmax(flying)]
-    hovering = (t >= takeoff + hover[0]) & (t <= takeoff + hover[1])
+    hover_rows = hovering(processed, hover)
 
     xy = {name: processed[c].to_numpy() for name, c in cols.items()}
     for name, marker in xy.items():
-        if not (hovering & ~np.isnan(marker).any(axis=1)).any():
+        if not (hover_rows & ~np.isnan(marker).any(axis=1)).any():
             raise ValueError(f"No {name} marker while hovering, {hover[0]:g}-{hover[1]:g} s after takeoff: "
                              f"set dihedral_hover in flights.yaml")
+    hinge = hinge_position(processed, top, hover)
     angles = pd.DataFrame(index=processed.index)
     for name, side in zip(DIHEDRALS, (-1, 1)):  # the left marker is on -y
-        angle = np.arctan2(xy[name][:, 0], side * xy[name][:, 1])
-        angles[name] = angle - np.nanmedian(angle[hovering])
+        angle = np.arctan2(xy[name][:, 0] - hinge[0], side * (xy[name][:, 1] - hinge[1]))
+        angles[name] = angle - np.nanmedian(angle[hover_rows])
     return angles
 
 
@@ -345,8 +401,11 @@ def process(cfg):
         print("Warning: poor correlation, check the sync")
 
     processed = merge(onboard, states, scale, offset)
-    angles = dihedral_angles(processed, cfg.dihedral_hover)
-    if not angles.empty:
+    if f"optitrack.frd.{DIHEDRALS[0]}.x" in processed:
+        top = top_marker(data_loader.read_mocap_markers(cfg.mocap_path, cfg.rigid_body)[0])
+        angles = dihedral_angles(processed, cfg.dihedral_hover, top)
+        hinge = 1000 * hinge_position(processed, top, cfg.dihedral_hover)
+        print(f"Dihedral hinge at x {hinge[0]:.1f}, y {hinge[1]:.1f} mm in the body frame")
         processed = processed.join(angles.add_prefix("optitrack."))
         ranges = ", ".join(f"{name} {np.degrees(angles[name].min()):.1f} to {np.degrees(angles[name].max()):.1f} deg"
                            for name in DIHEDRALS)

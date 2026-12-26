@@ -169,7 +169,8 @@ def read_mocap_markers(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]
     The drone rigid body gets the prefix 'fb'; the wing rigid bodies of older
     recordings get 'fblw' and 'fbrw'. Other rigid bodies and unlabeled markers
     are ignored. Columns are named e.g. fbx (position), fbqx (quaternion) and
-    fb1x (marker 1), in the Motive frame. The dihedral markers, when the take has
+    fb1x (marker 1, where the solved rigid body places it) and fbm1x (marker 1 as
+    measured), in the Motive frame. The dihedral markers, when the take has
     them, are named dlx/dly/dlz (left) and drx/dry/drz (right). Returns them with
     the time column, and the capture frame rate.
     """
@@ -188,7 +189,9 @@ def read_mocap_markers(path: str, rigid_body: str) -> tuple[pd.DataFrame, float]
         prefix = prefixes[body]
         ax = axis.lower()
 
-        if typ == "Rigid Body":
+        if typ == "Marker" and (number := re.search(r":Marker(\d+)$", name)):
+            cols[i] = f"{prefix}m{number[1]}{ax}"  # e.g. fbm1x
+        elif typ == "Rigid Body":
             cols[i] = f"{prefix}q{ax}" if measure == "Rotation" else f"{prefix}{ax}"  # e.g. fbqx, fbx
         elif typ == "Rigid Body Marker":
             marker_num = int(re.search(r"(\d+)$", name).group(1))

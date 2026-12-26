@@ -3,9 +3,11 @@ import pandas as pd
 import rerun as rr
 import rerun.blueprint as rrb
 import numpy as np
+from scipy import signal
 from scipy.spatial.transform import Rotation as R
 import argparse
 from flapper_data.data_loader import load, read_mocap_markers, rpm_to_freq
+from flapper_data.process_data import OUTPUT_RATE, hinge_position, hovering, top_marker
 
 # Frame definition: x forward, y left, z up
 # OptiTrack z,x,y --> x,y,z, switch also for quaternions
@@ -32,6 +34,14 @@ SKELETON = [
 ]
 SKELETON_COLOR = [200, 200, 200]
 MIS_SOLVED_COLOR = [255, 0, 255]
+
+# Dihedral arms of the processed view
+DIHEDRAL_CUTOFF = 5  # Hz, low-pass of the dihedral markers; the flapping is at ~12 Hz
+ARM_LENGTH = 0.06  # m, as drawn: past the markers
+ARC_RADIUS = 0.05  # m, of the drawn angles
+ARM_COLORS = {"left": [70, 130, 255], "right": [255, 80, 80]}
+HINGE_COLOR = [255, 200, 0]
+TOP_MARKER_COLOR = [0, 200, 0]
 
 
 def trail_view(**kwargs):
@@ -467,12 +477,25 @@ class FlapperLogger:
 
 DIHEDRAL_ANGLES = {side: f"optitrack.dihedral_{side}" for side in ("left", "right")}
 
-def processed_blueprint(df: pd.DataFrame) -> rrb.Blueprint:
-    """Layout of a processed flight; the dihedral angle plot only when it has the angles."""
-    angles = [rrb.TimeSeriesView(origin="/dihedral_angle/", name="dihedral angle [deg]")] if DIHEDRAL_ANGLES["left"] in df else []
+def processed_blueprint(top: np.ndarray | None = None) -> rrb.Blueprint:
+    """Layout of a processed flight; the dihedral views only when given its top_marker."""
+    flapper, angles = trail_view(), []
+    if top is not None:
+        # The arms on the still body, seen from right above the top marker with the nose up
+        above = rrb.Spatial3DView(
+            origin="/flapper/body",
+            contents="/flapper/body/dihedral/**",
+            name="dihedral from above (x up, y right)",
+            eye_controls=rrb.EyeControls3D(position=(top[0], top[1], top[2] - 0.05), look_target=top, eye_up=(1, 0, 0)),
+        )
+        flapper = rrb.Vertical(flapper, above, row_shares=[3, 2])
+        angles = [
+            rrb.TimeSeriesView(origin="/hinge_angle/", name=f"dihedral angle around the hinge, {DIHEDRAL_CUTOFF} Hz [deg]"),
+            rrb.TimeSeriesView(origin="/dihedral_angle/", name="dihedral angle, as exported [deg]", visible=False),
+        ]
     return rrb.Blueprint(
         rrb.Horizontal(
-            trail_view(),
+            flapper,
             rrb.Vertical(
                 rrb.TimeSeriesView(origin="/rates/", name="body rates FRD [rad/s]"),
                 rrb.TimeSeriesView(origin="/attitude/", name="attitude [rad]"),
@@ -518,6 +541,68 @@ def _wing_strips(df: pd.DataFrame, side: str) -> np.ndarray | None:
         tip = root + WING_SPAN * along
         wings.append(np.stack([root, tip, root + 0.75 * WING_SPAN * along + chord, root_bottom], axis=1))
     return np.stack(wings, axis=1)
+
+
+def hinge_angles(df: pd.DataFrame, hinge: np.ndarray, hover: tuple[float, float]):
+    """Angle of each dihedral arm around the hinge (x, y in the body FRD frame) [rad].
+
+    Measured from the lateral axis, positive with the arm forward, from the markers
+    low-passed at DIHEDRAL_CUTOFF. Returns {side: (angle, zero)}, where zero is the
+    median angle while hovering, hover = (start, end) in seconds after takeoff.
+    """
+    hover_rows = hovering(df, hover)
+    b, a = signal.butter(4, DIHEDRAL_CUTOFF, fs=OUTPUT_RATE)
+    angles = {}
+    for side, sign in (("left", -1), ("right", 1)):
+        raw = df[[f"optitrack.frd.dihedral_{side}.{axis}" for axis in "xy"]]
+        xy = signal.filtfilt(b, a, raw.interpolate(limit_direction="both").to_numpy(), axis=0)
+        xy[raw.isna().any(axis=1)] = np.nan
+        angle = np.arctan2(xy[:, 0] - hinge[0], sign * (xy[:, 1] - hinge[1]))
+        angles[side] = angle, float(np.nanmedian(angle[hover_rows]))
+    return angles
+
+
+def log_dihedral_arms(df: pd.DataFrame, top: np.ndarray, hover: tuple[float, float]) -> None:
+    """Log the hinge, the dihedral arms and their angles, on the body; top is its top_marker."""
+    root = "/flapper/body/dihedral"
+    hinge = hinge_position(df, top, hover)
+    print(f"Dihedral hinge at x {hinge[0] * 1000:.1f}, y {hinge[1] * 1000:.1f}, z {hinge[2] * 1000:.1f} mm")
+
+    def static(path, archetype):
+        rr.log(f"{root}/{path}", archetype, static=True)
+
+    static("top_marker", rr.Points3D([top], radii=0.0025, colors=TOP_MARKER_COLOR))
+    static("hinge", rr.Points3D([hinge], radii=0.002, colors=HINGE_COLOR))
+    # Down from the top marker to the plane of the arms, then forward to the hinge
+    static("hinge_offset", rr.LineStrips3D([[top, [*top[:2], hinge[2]], hinge]], radii=0.0004, colors=HINGE_COLOR))
+
+    time = rr.TimeColumn("time", duration=df["time"])
+    for side, (angle, zero) in hinge_angles(df, hinge, hover).items():
+        sign, color = (1 if side == "right" else -1), ARM_COLORS[side]
+
+        def ray(angle, radius):
+            """Point at a radius from the hinge, at an angle from the lateral axis."""
+            return hinge + radius * np.stack([np.sin(angle), sign * np.cos(angle), np.zeros_like(angle)], axis=-1)
+
+        static(f"{side}/lateral", rr.LineStrips3D([[hinge, ray(0.0, ARM_LENGTH)]], radii=0.0002, colors=[110, 110, 110]))
+        static(f"{side}/hover_zero", rr.LineStrips3D([[hinge, ray(zero, ARM_LENGTH)]], radii=0.0003, colors=[255, 255, 255]))
+        static(f"{side}/marker", rr.Points3D.from_fields(radii=0.002, colors=color))
+        static(f"{side}/arm", rr.LineStrips3D.from_fields(radii=0.0008, colors=color))
+        static(f"{side}/angle", rr.LineStrips3D.from_fields(radii=0.0006, colors=HINGE_COLOR, show_labels=True))
+
+        seen = np.isfinite(angle)
+        moving = angle[seen]
+        seen_time = [rr.TimeColumn("time", duration=df["time"][seen])]
+        marker = df.loc[seen, [f"optitrack.frd.dihedral_{side}.{axis}" for axis in "xyz"]].to_numpy()
+        arm = np.stack([np.tile(hinge, (len(moving), 1)), ray(moving, ARM_LENGTH)], axis=1)
+        arc = ray(zero + (moving - zero)[:, np.newaxis] * np.linspace(0, 1, 16), ARC_RADIUS)
+        labels = [f"{d:+.1f}°" for d in np.degrees(moving - zero)]
+        rr.send_columns(f"{root}/{side}/marker", indexes=seen_time, columns=rr.Points3D.columns(positions=marker))
+        rr.send_columns(f"{root}/{side}/arm", indexes=seen_time, columns=rr.LineStrips3D.columns(strips=arm))
+        rr.send_columns(f"{root}/{side}/angle", indexes=seen_time, columns=rr.LineStrips3D.columns(strips=arc, labels=labels))
+
+        rr.log(f"/hinge_angle/{side}", rr.SeriesLines(colors=color, names=side), static=True)
+        rr.send_columns(f"/hinge_angle/{side}", indexes=[time], columns=rr.Scalars.columns(scalars=np.degrees(angle - zero)))
 
 
 def log_processed(df: pd.DataFrame) -> None:
@@ -611,16 +696,25 @@ if __name__ == "__main__":
         default=False,
         help="Use processed data instead of raw data",
     )
+    parser.add_argument("--save", help="Write a .rrd recording instead of opening the viewer")
     args = parser.parse_args()
 
     cfg = load(args.flight)
 
-    rr.init("Rerun_Flapper", spawn=True)
+    rr.init("Rerun_Flapper", spawn=not args.save)
+    if args.save:
+        rr.save(args.save)
 
     if args.processed:
         df = pd.read_csv(cfg.processed_path)
-        rr.send_blueprint(processed_blueprint(df))
+        top = None
+        if DIHEDRAL_ANGLES["left"] in df:
+            # The top marker is only in the raw take
+            top = top_marker(read_mocap_markers(cfg.mocap_path, cfg.rigid_body)[0])
+        rr.send_blueprint(processed_blueprint(top))
         log_processed(df)
+        if top is not None:
+            log_dihedral_arms(df, top, cfg.dihedral_hover)
     else:
         df, fps = read_mocap_markers(cfg.mocap_path, cfg.rigid_body)
         rr.send_blueprint(FlapperLogger.BLUEPRINT)
